@@ -57,7 +57,7 @@ STORAGES = {
     "int8": lambda group, shared: group != "head",
     "mixed": lambda group, shared: group in ("attn", "ple") or (group == "mlp" and not shared),
 }
-CAP = 2048  # positions of the RoPE tables (and the program's KV caches)
+CAP = 2048  # positions of the RoPE tables (and the program's KV caches); --context sets another
 
 
 def storage_dir(model, storage):
@@ -177,10 +177,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", choices=MODELS, default="e2b")
     ap.add_argument("--storage", choices=STORAGES, default="int4")
+    ap.add_argument("--context", type=int, default=CAP,
+                    help="positions (default 2048); another value writes manifest, recipe and RoPE tables to "
+                         "ctx<N>/ in the storage's directory, which takes a link to its gemma4.bin (the same file)")
     a = ap.parse_args()
+    globals()["CAP"] = a.context
     repo, rev = MODELS[a.model]
     mdir = ROOT / "build/gemma4" / a.model
     out = storage_dir(a.model, a.storage)
+    if a.context != 2048:
+        out = out / f"ctx{a.context}"
     out.mkdir(parents=True, exist_ok=True)
     for f in FILES:
         if not (mdir / f).exists():

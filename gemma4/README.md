@@ -491,6 +491,25 @@ the GPU cooled to 45 °C; the plugin built from `driver/` at e6eae59 or later:
 A replayed step takes 25.8–26.4 ms, the time the GPU needs for it alone (25.7 ms): decode no longer waits for the
 host. The first step takes 37 ms and the recorded one 31 ms. The logits are bit-identical to `GEMMA4_GRAPH=0`'s.
 
+### A 4,096-token prompt
+
+`export.py --context 4608` writes a manifest and RoPE tables for 4,608 positions to `ctx4608/`; that directory, with
+a link to the same `gemma4.bin`, is the model directory. `prompts/long4k.txt` is 4,096 tokens with the chat template:
+the start of `../BLOG-COOPMAT.md`, then the same request to summarize. E2B int4 on the same QRD, 64 tokens generated,
+each run after the GPU cooled to 45 °C, against llama.cpp b8e1f3f (Qualcomm's `opencl/x2-unified-everything`
+branch, `ggml-org/gemma-4-E2B-it-GGUF` Q4_0, with and without Qualcomm's kernel library):
+
+| | Decode | Prompt |
+|---|---|---|
+| **This program** (graph replayed; `GEMMA4_GRAPH=0`: 29.5 tokens/s) | **30.8–31.1 tokens/s** (32.2–32.4 ms) | 2.57–2.60 s |
+| llama.cpp (`llama-bench` tg64 at depth 4096; `llama-completion`: 27.7–28.6) | 28.6–28.8 tokens/s | 1.8 s (library) / 2.2 s |
+| llama.cpp with Gemma 4's MTP drafter (`gemma-4-E2B-it-assistant`, `--spec-type draft-mtp`), 1 / 2 / 3 drafted tokens | 22.5 / 20.2 / 19.0 tokens/s (library) | |
+
+The drafter is accepted for 33% of first drafts at this length (63–69% at 960 tokens), and llama.cpp's
+draft-and-verify step costs about 59 ms against 35 ms for a plain step. Against `reference.py` at 4,096 tokens, the
+greedy token agrees at all 16 positions checked (median KL 2e-4). At 4K a step takes 6 ms more than at 960 tokens:
+attention reads every cached position as fp32 K and V.
+
 ## Run it
 
 ```bash
@@ -500,6 +519,7 @@ cc -O2 -ffp-contract=off -o build/gemma4/bin/convert gemma4/convert.c
 (cd build/gemma4/e2b; ../bin/convert hf recipe.txt gemma4.bin)                       # for the reference
 build/vla/venv/bin/python gemma4/export.py --model e2b --storage int8   # build/gemma4/e2b/int8: recipe, manifest, RoPE
 (cd build/gemma4/e2b/int8; ../../bin/convert ../hf recipe.txt gemma4.bin)
+build/vla/venv/bin/python gemma4/export.py --model e2b --context 4608   # build/gemma4/e2b/ctx4608: for prompts/long4k.txt
 python3 android/build.py gemma4                               # build/android/gemma4: gemma4, gemma4_convert, runtime
 D=/data/local/tmp/gemma4
 adb push build/android/gemma4 $D/
@@ -552,3 +572,4 @@ on the `adb shell` line dropped the lab's bridge. Then it runs one plain command
 | `step_profile.py` | time per kernel of a decode step or a prefill (`VK_SERVER_PROFILE=2`) |
 | `bench_gemv.mojo` | the int4 matrix-vector kernels on E2B's shapes, and the plain-read ceiling |
 | `prompts/long.txt` | the 960-token prompt: the start of this repo's Part 4 post, then "Summarize the text above in three sentences." |
+| `prompts/long4k.txt` | the 4,096-token prompt: more of the same post, the same request |
