@@ -2,15 +2,18 @@
 # in (llama_vk.c shares them); these take the sizes as arguments, and the head dim HD and the query heads a KV head as
 # parameters. The KV cache is position-major ([position][kvh HD]), as gemma4/kernels' attention reads it, and q is
 # scaled by 1 / sqrt(HD) as it is rotated (those kernels' scores leave the scale out).
+from std.collections import Array
 from std.math import exp, sqrt
 from std.memory import bitcast, stack_allocation
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.memory import AddressSpace
+from max.gpu.primitives.warp import shuffle_xor
 from max.gpu.compute.arch.mma_spirv import CoopMatrix, MATRIX_A, MATRIX_B, ACCUMULATOR
 
 comptime F32 = UnsafePointer[Float32, MutAnyOrigin]
 comptime F16 = UnsafePointer[Float16, MutAnyOrigin]
 comptime U32 = UnsafePointer[UInt32, MutAnyOrigin]
+comptime I32 = UnsafePointer[Int32, MutAnyOrigin]
 comptime EPS = Float32(1e-5)
 comptime T = 256  # rmsnorm's threads
 
@@ -132,12 +135,25 @@ def norm_pack_t(x: F32, w: F16, sc: F32, xa: U32, d: Int32):
         dst[q] = sb[(q % 512) // 8 * 32 + (q // 512) * 8 + q % 8]
 
 
-def rope[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, p0: Int32, h: Int32, kvh: Int32, stride: Int32,
-                  scale: Float32):
+def rope[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, kh: F16, vh: F16, p0: Int32, h: Int32, kvh: Int32,
+                  stride: Int32, scale: Float32):
     """RoPE for row block_idx.y of qkv (rows `stride` floats apart: h q heads | kvh k heads | kvh v heads of HD), at
     position p0 + row: q rotated in place and times `scale`; k rotated and, with v, stored at that position of the
     cache ([position][kvh HD]). A thread a rotated pair (grid: (h + kvh) HD / 2 threads by rows). The tables: [position]
-    [HD / 2] (transformers' cos and sin, whose two halves are equal)."""
+    [HD / 2] (transformers' cos and sin, whose two halves are equal). K and V also go to the fp16 cache kh, vh (decode's
+    attention reads that one: attn_split16)."""
+    _rope[HD](qkv, cos, sin, kc, vc, kh, vh, Int(p0), h, kvh, stride, scale)
+
+
+def rope_d[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, kh: F16, vh: F16, pos: I32, h: Int32, kvh: Int32,
+                    stride: Int32, scale: Float32):
+    """rope for one row at the position in pos[0] (device memory: a recorded decode step's position)."""
+    _rope[HD](qkv, cos, sin, kc, vc, kh, vh, Int(pos[0]), h, kvh, stride, scale)
+
+
+@always_inline
+def _rope[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, kh: F16, vh: F16, p0: Int, h: Int32, kvh: Int32,
+                   stride: Int32, scale: Float32):
     comptime HALF = HD // 2
     var t = global_idx.x
     var nh = Int(h)
@@ -145,7 +161,7 @@ def rope[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, p0: Int32, h: 
     if t >= (nh + nkv) * HALF:
         return
     var row = Int(block_idx.y)
-    var p = Int(p0) + row
+    var p = p0 + row
     var base = row * Int(stride)
     var isq = t < nh * HALF
     var e = t if isq else t - nh * HALF
@@ -166,13 +182,19 @@ def rope[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, p0: Int32, h: 
         kc[dst] = ra
         kc[dst + HALF] = rb
         var vo = base + (nh + nkv) * HD + hh * HD + i
-        vc[dst] = qkv[vo]
-        vc[dst + HALF] = qkv[vo + HALF]
+        var va = qkv[vo]
+        var vb = qkv[vo + HALF]
+        vc[dst] = va
+        vc[dst + HALF] = vb
+        kh[dst] = ra.cast[DType.float16]()
+        kh[dst + HALF] = rb.cast[DType.float16]()
+        vh[dst] = va.cast[DType.float16]()
+        vh[dst + HALF] = vb.cast[DType.float16]()
 
 
-def rope_pack[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, qp: F32, h: Int32, kvh: Int32,
-                       stride: Int32, rows: Int32, scale: Float32):
-    """rope for the prompt (positions 0 .., row = position), also writing q (scaled) as p_scores_packed's fp32 A tiles,
+def rope_pack[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, kh: F16, vh: F16, qp: F32, h: Int32,
+                       kvh: Int32, stride: Int32, rows: Int32, scale: Float32, p0: Int32):
+    """rope for the prompt (row at position p0 + row), also writing q (scaled) as p_scores_packed's fp32 A tiles,
     [head][rows / 64][HD / 8][64][8] (each 64 x 8 tile contiguous). K and V go into the cache, as rope's.
     (Writing k transposed too, for B tiles of contiguous keys, cost more in scattered 4-byte stores than it saved.)"""
     comptime HALF = HD // 2
@@ -190,8 +212,9 @@ def rope_pack[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, qp: F32, 
     var off = base + (0 if isq else nh * HD) + hh * HD + i
     var a = qkv[off]
     var b = qkv[off + HALF]
-    var c = cos[row * HALF + i]
-    var s = sin[row * HALF + i]
+    var pos = Int(p0) + row
+    var c = cos[pos * HALF + i]
+    var s = sin[pos * HALF + i]
     var ra = a * c - b * s
     var rb = b * c + a * s
     var nr = Int(rows)
@@ -204,21 +227,166 @@ def rope_pack[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, qp: F32, 
         qp[((tile + i // 8) * 64 + row % 64) * 8 + i % 8] = ra
         qp[((tile + (i + HALF) // 8) * 64 + row % 64) * 8 + (i + HALF) % 8] = rb
     else:
-        var dst = row * nkv * HD + hh * HD + i
+        var dst = pos * nkv * HD + hh * HD + i
         kc[dst] = ra
         kc[dst + HALF] = rb
         var vo = base + (nh + nkv) * HD + hh * HD + i
-        vc[dst] = qkv[vo]
-        vc[dst + HALF] = qkv[vo + HALF]
+        var va = qkv[vo]
+        var vb = qkv[vo + HALF]
+        vc[dst] = va
+        vc[dst + HALF] = vb
+        kh[dst] = ra.cast[DType.float16]()
+        kh[dst + HALF] = rb.cast[DType.float16]()
+        vh[dst] = va.cast[DType.float16]()
+        vh[dst + HALF] = vb.cast[DType.float16]()
+
+
+comptime CH = 64  # attn_split's positions a workgroup (its 64 lanes, one a position, in the softmax)
+comptime NEG = Float32(-3.0e38)
+
+
+def attn_split[HD: Int, NQ: Int](q: F32, kc: F32, vc: F32, po: F32, pml: F32, pos: Int32, kvh: Int32,
+                                 capacity: Int32):
+    """Decode attention split over positions (flash decoding), part 1: workgroup (c, g) takes KV head g's positions
+    c CH .. c CH + CH - 1 (those <= pos) for its NQ query heads: their scores (q already scaled), softmax within the
+    chunk, and P V. Writes each head's unnormalized output to po[(h capacity / CH + c) HD ..] and its (max, sum) to
+    pml. K and V rows are read once, HD / 4 lanes a row (16-byte loads). Grid: (chunks, kvh)."""
+    _attn_split[HD, NQ, DType.float32](q, kc, vc, po, pml, Int(pos), kvh, capacity)
+
+
+def attn_split_d[HD: Int, NQ: Int](q: F32, kc: F32, vc: F32, po: F32, pml: F32, pos: I32, kvh: Int32,
+                                   capacity: Int32):
+    """attn_split at the position in pos[0]: the grid covers capacity / CH chunks; those past it do nothing."""
+    _attn_split[HD, NQ, DType.float32](q, kc, vc, po, pml, Int(pos[0]), kvh, capacity)
+
+
+def attn_split16[HD: Int, NQ: Int](q: F32, kh: F16, vh: F16, po: F32, pml: F32, pos: Int32, kvh: Int32,
+                                   capacity: Int32):
+    """attn_split over the fp16 cache (half the bytes; 8-byte loads)."""
+    _attn_split[HD, NQ, DType.float16](q, kh, vh, po, pml, Int(pos), kvh, capacity)
+
+
+def attn_split16_d[HD: Int, NQ: Int](q: F32, kh: F16, vh: F16, po: F32, pml: F32, pos: I32, kvh: Int32,
+                                     capacity: Int32):
+    _attn_split[HD, NQ, DType.float16](q, kh, vh, po, pml, Int(pos[0]), kvh, capacity)
+
+
+@always_inline
+def _attn_split[HD: Int, NQ: Int, KT: DType](q: F32, kc: UnsafePointer[Scalar[KT], MutAnyOrigin],
+                                             vc: UnsafePointer[Scalar[KT], MutAnyOrigin], po: F32, pml: F32, pos: Int,
+                                             kvh: Int32, capacity: Int32):
+    comptime LP = HD // 4  # lanes a position
+    comptime PP = 64 // LP  # positions a pass
+    var c = Int(block_idx.x)
+    var g = Int(block_idx.y)
+    if c * CH > pos:
+        return
+    var sc = stack_allocation[NQ * CH, Float32, address_space=AddressSpace.SHARED]()
+    var t = Int(thread_idx.x)
+    var e = t % LP
+    var grp = t // LP
+    var nkv = Int(kvh)
+    var row = nkv * HD
+    var qs = Array[SIMD[DType.float32, 4], NQ](fill=SIMD[DType.float32, 4](0))
+    comptime for j in range(NQ):
+        qs[j] = q.load[width=4]((g * NQ + j) * HD + 4 * e)
+    for i in range(CH // PP):
+        var k = i * PP + grp
+        var p = c * CH + k
+        var kv = kc.load[width=4](min(p, pos) * row + g * HD + 4 * e).cast[DType.float32]()
+        comptime for j in range(NQ):
+            var d = (qs[j] * kv).reduce_add()
+            comptime for st in range(5):
+                comptime if (1 << st) < LP:
+                    d += shuffle_xor(d, UInt32(1 << st))
+            if e == 0:
+                sc[j * CH + k] = d if p <= pos else NEG
+    barrier()
+    var ms = Array[Float32, NQ](fill=Float32(0))
+    var ls = Array[Float32, NQ](fill=Float32(0))
+    comptime for j in range(NQ):
+        var v = sc[j * CH + t]
+        var m = v
+        comptime for st in range(6):
+            m = max(m, shuffle_xor(m, UInt32(32 >> st)))
+        var w = exp(v - m) if v > NEG else Float32(0)
+        var l = w
+        comptime for st in range(6):
+            l += shuffle_xor(l, UInt32(32 >> st))
+        sc[j * CH + t] = w
+        ms[j] = m
+        ls[j] = l
+    barrier()
+    var acc = Array[SIMD[DType.float32, 4], NQ](fill=SIMD[DType.float32, 4](0))
+    for i in range(CH // PP):
+        var k = i * PP + grp
+        var p = c * CH + k
+        var vv = vc.load[width=4](min(p, pos) * row + g * HD + 4 * e).cast[DType.float32]()
+        comptime for j in range(NQ):
+            acc[j] += sc[j * CH + k] * vv
+    var slots = Int(capacity) // CH
+    comptime for j in range(NQ):
+        var a = acc[j]
+        comptime for st in range(3):
+            comptime if (LP << st) < 64:
+                comptime for x in range(4):
+                    a[x] += shuffle_xor(a[x], UInt32(LP << st))
+        var h = g * NQ + j
+        if grp == 0:
+            po.store((h * slots + c) * HD + 4 * e, a)
+        if t == 0:
+            pml[(h * slots + c) * 2] = ms[j]
+            pml[(h * slots + c) * 2 + 1] = ls[j]
+
+
+def attn_merge[HD: Int](po: F32, pml: F32, y: F32, pos: Int32, capacity: Int32):
+    """Decode attention part 2: head block_idx.x's output y[h HD ..] from attn_split's chunks (each rescaled to the
+    largest max)."""
+    _attn_merge[HD](po, pml, y, Int(pos), capacity)
+
+
+def attn_merge_d[HD: Int](po: F32, pml: F32, y: F32, pos: I32, capacity: Int32):
+    _attn_merge[HD](po, pml, y, Int(pos[0]), capacity)
+
+
+@always_inline
+def _attn_merge[HD: Int](po: F32, pml: F32, y: F32, pos: Int, capacity: Int32):
+    comptime W = HD // 64  # dims a lane
+    var h = Int(block_idx.x)
+    var t = Int(thread_idx.x)
+    var slots = Int(capacity) // CH
+    var n = pos // CH + 1
+    var base = h * slots
+    var m = NEG
+    for c in range(n):
+        m = max(m, pml[(base + c) * 2])
+    var l = Float32(0)
+    var acc = SIMD[DType.float32, W](0)
+    for c in range(n):
+        var f = exp(pml[(base + c) * 2] - m)
+        l += pml[(base + c) * 2 + 1] * f
+        acc += po.load[width=W]((base + c) * HD + t * W) * f
+    y.store(h * HD + t * W, acc / l)
 
 
 def attn_scores[NQ: Int](q: F32, kc: F32, y: F32, pos: Int32, kvh: Int32, hd: Int32, capacity: Int32):
     """gemma4's g4k.attn_scores for any number of query heads a KV head (its SIMD accumulator is NQ wide, and a SIMD
     width must be a power of two: Llama 3.2 3B has 3): q . k (q already scaled) for cached positions 0 .. pos, a
     thread per KV head g and position t for its NQ query heads. Head h's scores at y[h capacity + t]."""
+    _attn_scores[NQ](q, kc, y, Int(pos), kvh, hd, capacity)
+
+
+def attn_scores_d[NQ: Int](q: F32, kc: F32, y: F32, pos: I32, kvh: Int32, hd: Int32, capacity: Int32):
+    """attn_scores at the position in pos[0]: the grid covers kvh * capacity threads, and those past this step's
+    span do nothing."""
+    _attn_scores[NQ](q, kc, y, Int(pos[0]), kvh, hd, capacity)
+
+
+@always_inline
+def _attn_scores[NQ: Int](q: F32, kc: F32, y: F32, pos: Int, kvh: Int32, hd: Int32, capacity: Int32):
     comptime W = 1 if NQ == 1 else (2 if NQ == 2 else (4 if NQ <= 4 else 8))
     var i = global_idx.x
-    var length = Int(pos) + 1
+    var length = pos + 1
     var n = Int(hd)
     if i < Int(kvh) * length:
         var g = i // length
@@ -249,12 +417,14 @@ def p_add(x: F32, y: F32, total: Int32):
 # 64 x 8 A tiles, which rope_pack writes as it rotates it.
 
 
-def p_scores_packed[HD: Int](qp: F32, kc: F32, y: F32, nq: Int32, kvh: Int32, rows: Int32, capacity: Int32):
+def p_scores_packed[HD: Int](qp: F32, kc: F32, y: F32, nq: Int32, kvh: Int32, rows: Int32, capacity: Int32,
+                             p0: Int32):
     """p_scores with q from rope_pack (A tiles contiguous, 64 x 8 fp32) and K column-major from the position-major
-    cache. Grid: row blocks x heads x key blocks."""
+    cache, the rows at positions p0 .. (p0 a multiple of 64). Grid: row blocks x heads x key blocks (to the last row's
+    position)."""
     var i = Int(block_idx.x)
     var j = Int(block_idx.z)
-    if j > i:
+    if j > Int(p0) // 64 + i:
         return
     var h = Int(block_idx.y)
     var nr = Int(rows)
@@ -271,14 +441,14 @@ def p_scores_packed[HD: Int](qp: F32, kc: F32, y: F32, nq: Int32, kvh: Int32, ro
     acc.store(y.unsafe_offset((h * nr + 64 * i) * cap + 64 * j), cap)
 
 
-def p_softmax(scores: F32, count: Int32, rows: Int32, capacity: Int32):
-    """Head block_idx.x's scores of row block_idx.y (p_scores' layout), in place, to probabilities over keys 0 .. row,
-    and zeros for the rest of its block's keys. Padding rows (row >= count) get zeros only."""
+def p_softmax(scores: F32, count: Int32, rows: Int32, capacity: Int32, p0: Int32):
+    """Head block_idx.x's scores of row block_idx.y (p_scores' layout), in place, to probabilities over keys 0 .. p0 +
+    row, and zeros for the rest of its block's keys. Padding rows (row >= count) get zeros only."""
     var sp = stack_allocation[64, Float32, address_space=AddressSpace.SHARED]()
     var lane = Int(thread_idx.x)
     var r = Int(block_idx.y)
     var s = scores + (Int(block_idx.x) * Int(rows) + r) * Int(capacity)
-    var last = r if r < Int(count) else -1  # no keys for a padding row
+    var last = Int(p0) + r if r < Int(count) else -1  # no keys for a padding row
     var highest: Float32 = -3.402823e38
     for t0 in range(0, last + 1, 64):
         if t0 + lane <= last:
@@ -304,12 +474,13 @@ def p_softmax(scores: F32, count: Int32, rows: Int32, capacity: Int32):
             sp[lane] += sp[lane + (32 >> stage)]
         barrier()
     var inv = 1 / sp[0] if last >= 0 else Float32(0)
-    for t0 in range(0, (r // 64) * 64 + 64, 64):
+    for t0 in range(0, Int(p0) + (r // 64) * 64 + 64, 64):
         var t = t0 + lane
         s[t] = s[t] * inv if t <= last else 0
 
 
-def p_values[HD: Int](pr: F32, vc: F32, y: F32, nq: Int32, kvh: Int32, heads: Int32, rows: Int32, capacity: Int32):
+def p_values[HD: Int](pr: F32, vc: F32, y: F32, nq: Int32, kvh: Int32, heads: Int32, rows: Int32, capacity: Int32,
+                      p0: Int32):
     """Attention output for rows 64 block_idx.x .. and columns 64 (block_idx.y % (HD / 64)) of head block_idx.y /
     (HD / 64): P V over the keys up to the block's last row, P from p_softmax (rows `capacity` apart), V straight from
     the cache; fp32 cooperative products. y: rows of heads HD."""
@@ -322,7 +493,7 @@ def p_values[HD: Int](pr: F32, vc: F32, y: F32, nq: Int32, kvh: Int32, heads: In
     var g = h // Int(nq)
     var pbase = pr + (h * Int(rows) + i0) * cap
     var acc = CoopMatrix[DType.float32, 64, 64, ACCUMULATOR].zero()
-    for t0 in range(0, i0 + 64, 8):  # the 840's fp32 product: 64 x 64 x 8
+    for t0 in range(0, Int(p0) + i0 + 64, 8):  # the 840's fp32 product: 64 x 64 x 8
         var a = CoopMatrix[DType.float32, 64, 8, MATRIX_A].load(pbase.unsafe_offset(t0), cap)
         var b = CoopMatrix[DType.float32, 8, 64, MATRIX_B].load(vc.unsafe_offset(t0 * row + g * HD + c * 64), row)
         acc = a.multiply_add(b, acc)

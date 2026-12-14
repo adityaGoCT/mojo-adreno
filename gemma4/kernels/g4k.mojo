@@ -146,7 +146,7 @@ def group_sum[LOG: Int](v: Float32) -> Float32:
 
 
 def gemv_r[LOG: Int, EPI: Int](wq: U32, ws: F16, x: F32, y: F32, cols: Int32, rows: Int32, cap: Float32):
-    """Y[r] = W[r] . x, int4 W, 2^LOG lanes a row; EPI 1: Gemma's soft-cap of it (the head)."""
+    """Y[r] = W[r] . x, int4 W, 2^LOG lanes a row; EPI 1: Gemma's soft-cap of it (the head); EPI 2: y[r] += it."""
     comptime L = 1 << LOG
     var t = Int(thread_idx.x)
     var r = Int(block_idx.x) * (64 // L) + t // L
@@ -155,12 +155,15 @@ def gemv_r[LOG: Int, EPI: Int](wq: U32, ws: F16, x: F32, y: F32, cols: Int32, ro
     if u == 0 and r < Int(rows):
         comptime if EPI == 1:
             y[r] = softcap(s, cap)
+        elif EPI == 2:
+            y[r] += s
         else:
             y[r] = s
 
 
-def gate_up_r[LOG: Int](wq: U32, ws: F16, x: F32, a: F32, cols: Int32, f: Int32):
-    """The gate_up_gelu above for int4, 2^LOG lanes a row: 64 / 2^LOG values of j a workgroup (f a multiple)."""
+def gate_up_r[LOG: Int, SILU: Bool = False](wq: U32, ws: F16, x: F32, a: F32, cols: Int32, f: Int32):
+    """The gate_up_gelu above for int4, 2^LOG lanes a row: 64 / 2^LOG values of j a workgroup (f a multiple).
+    SILU: silu(gate) * up instead (Llama)."""
     comptime L = 1 << LOG
     var t = Int(thread_idx.x)
     var j = Int(block_idx.x) * (64 // L) + t // L
@@ -168,7 +171,10 @@ def gate_up_r[LOG: Int](wq: U32, ws: F16, x: F32, a: F32, cols: Int32, f: Int32)
     var g = group_sum[LOG](dot16[L](wq, ws, j, Int(cols), x, u))
     var up = group_sum[LOG](dot16[L](wq, ws, Int(f) + j, Int(cols), x, u))
     if u == 0:
-        a[j] = gelu_tanh(g) * up
+        comptime if SILU:
+            a[j] = g / (1 + exp(-g)) * up
+        else:
+            a[j] = gelu_tanh(g) * up
 
 
 def ple_gate_r[LOG: Int](wq: U32, ws: F16, x: F32, ple: F32, off: Int32, a: F32, cols: Int32):

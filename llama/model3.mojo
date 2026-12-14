@@ -6,7 +6,9 @@
 # ones, or lkh's fp16 ones with LLAMA_GEMM=q, as llama/model.mojo) and gemma4's attention on the matrix units. The KV
 # cache is position-major ([position][KVH HD]), as those attention kernels read it.
 from std.collections import Dict
+from std.ffi import OwnedDLHandle
 from std.math import sqrt
+from std.os import getenv
 from std.time import perf_counter_ns
 from max.gpu.host import DeviceBuffer, DeviceContext, Dim
 
@@ -58,6 +60,9 @@ struct Llama3(Movable):
     var logit_chunks: List[DeviceBuffer[DType.float32]]
     var kc: List[DeviceBuffer[DType.float32]]
     var vc: List[DeviceBuffer[DType.float32]]
+    var kh: List[DeviceBuffer[DType.float16]]  # the cache in fp16 too (RoPE writes both): decode's attention reads it
+    var vh: List[DeviceBuffer[DType.float16]]
+    var kv16: Bool  # decode attention over kh, vh (LLAMA_KV16=0: over kc, vc)
     var xa: DeviceBuffer[DType.float16]  # lkh's X: fp16 R tiles of up to CAP rows of the widest k
     var part: DeviceBuffer[DType.float16]  # lkh's fp16 partial products, a K chunk each
     var nsc: DeviceBuffer[DType.float32]  # lg.norm_scale's per-row scales (CAP rows)
@@ -75,6 +80,18 @@ struct Llama3(Movable):
     var reg: Bool  # LLAMA_GEMM=k's products with the int4 weights dequantized in registers, from panels (LLAMA_REG=0: off)
     var pw: Dict[String, DeviceBuffer[DType.uint32]]  # lkh.repack_q4's panels of the projections (reg)
     var ps: Dict[String, DeviceBuffer[DType.float16]]  # and their scales
+    var rows_r: Bool  # decode's int4 products on g4k.gemv_r's lanes a row (LLAMA_GEMV=old: gemv_q4, a row a workgroup)
+    # decode() records a step after the embedding and replays it (the driver plugin's M_driver_vulkan_graph_*;
+    # LLAMA_GRAPH=0: off): the position goes through dpos, read by lg.rope_d, lg.attn_scores_d and g4k.attn_values_d.
+    var graphs: Bool
+    var lib: OwnedDLHandle  # the driver plugin (MODULAR_DRIVER_PLUGINS' path), for the graph calls
+    var graph: Int  # the recorded step's id; 0 before the first decode(), -1 after it (the second records)
+    var dpos: DeviceBuffer[DType.int32]
+    var tokd: DeviceBuffer[DType.int32]  # a step's greedy token (g4k.argmax of the logits)
+    var pch: Int  # the prompt's rows at a time (LLAMA_PCH, default 512): longer prompts go in chunks (prefill_chunks)
+    var split: Bool  # decode attention split over positions (lg.attn_split + attn_merge; LLAMA_ATTN=old: scores, values)
+    var po: DeviceBuffer[DType.float32]  # attn_split's per-chunk outputs [H][CAP / 64][HD]
+    var pml: DeviceBuffer[DType.float32]  # and their (max, sum)
 
     def __init__(out self, ctx: DeviceContext, dir: String, gemmq: Bool = False, synth: Bool = False) raises:
         """dir: run3.py's manifest.txt and weights.bin. synth: no weights.bin, every tensor filled on the GPU with
@@ -126,10 +143,22 @@ struct Llama3(Movable):
             v.enqueue_fill(0)
             self.kc.append(k)
             self.vc.append(v)
+        self.kh = List[DeviceBuffer[DType.float16]]()
+        self.vh = List[DeviceBuffer[DType.float16]]()
+        for _ in range(self.L):
+            var k = ctx.enqueue_create_buffer[DType.float16](self.CAP * self.KVH * self.HD)
+            var v = ctx.enqueue_create_buffer[DType.float16](self.CAP * self.KVH * self.HD)
+            k.enqueue_fill(0)
+            v.enqueue_fill(0)
+            self.kh.append(k)
+            self.vh.append(v)
+        self.kv16 = getenv("LLAMA_KV16") != "0"
         var kmax = max(D, self.F, self.H * self.HD)
         var nmax = max(groups(D, GCH) * max(self.QKV, 2 * self.F), groups(max(self.F, self.H * self.HD), GCH) * D)
-        self.xa = ctx.enqueue_create_buffer[DType.float16](self.CAP * kmax if gemmq else 1)
-        self.part = ctx.enqueue_create_buffer[DType.float16](self.CAP * nmax if gemmq else 1)
+        self.pch = max(128, Int(getenv("LLAMA_PCH", "512")) // 128 * 128)
+        var prow = min(self.CAP, self.pch)  # the prompt's rows at a time
+        self.xa = ctx.enqueue_create_buffer[DType.float16](prow * kmax if gemmq else 1)
+        self.part = ctx.enqueue_create_buffer[DType.float16](prow * nmax if gemmq else 1)
         self.nsc = ctx.enqueue_create_buffer[DType.float32](self.CAP)
         self.fuse = True
         self.norm_tiled = True
@@ -139,12 +168,67 @@ struct Llama3(Movable):
         self.times = Dict[String, Float64]()
         self.mark = 0
         self.fa = List[DeviceBuffer[DType.float16]]()
-        self.xb = ctx.enqueue_create_buffer[DType.float16](self.CAP * kmax if gemmq else 1)
+        self.xb = ctx.enqueue_create_buffer[DType.float16](prow * kmax if gemmq else 1)
         self.ss = ctx.enqueue_create_buffer[DType.float32](self.CAP * (D // 64))
         self.reg = False
         self.qkvt = 22
         self.pw = Dict[String, DeviceBuffer[DType.uint32]]()
         self.ps = Dict[String, DeviceBuffer[DType.float16]]()
+        self.rows_r = getenv("LLAMA_GEMV") != "old"
+        self.dpos = ctx.enqueue_create_buffer[DType.int32](4)
+        self.tokd = ctx.enqueue_create_buffer[DType.int32](4)
+        self.split = getenv("LLAMA_ATTN") != "old"
+        self.po = ctx.enqueue_create_buffer[DType.float32](self.H * (self.CAP // lg.CH) * self.HD)
+        self.pml = ctx.enqueue_create_buffer[DType.float32](self.H * (self.CAP // lg.CH) * 2)
+        self.graph = 0
+        self.graphs = False
+        self.lib = OwnedDLHandle()
+        if getenv("LLAMA_GRAPH") != "0":
+            var spec = getenv("MODULAR_DRIVER_PLUGINS")
+            var at = spec.find("@")
+            if at >= 0:
+                self.lib = OwnedDLHandle(String(spec[byte=at + 1:]))
+                self.graphs = self.lib.check_symbol("M_driver_vulkan_graph_begin")
+        # decode's kernels, loaded now (the driver compiles each, up to ~50 ms) rather than in the first decode step
+        if self.rows_r:
+            _ = ctx.compile_function[g4k.gemv_r[6, 0]]()
+            _ = ctx.compile_function[g4k.gemv_r[6, 2]]()
+            _ = ctx.compile_function[g4k.gate_up_r[6, True]]()
+        else:
+            _ = ctx.compile_function[gemv_q4.gemv_q4]()
+            _ = ctx.compile_function[gemv_add_q4.gemv_add_q4]()
+        _ = ctx.compile_function[lg.embed]()
+        _ = ctx.compile_function[lg.rmsnorm]()
+        _ = ctx.compile_function[lk.silu_mul]()
+        _ = ctx.compile_function[g4k.argmax]()
+        if self.split:
+            self.load_split(self.graphs)
+        if self.graphs:
+            if self.HD == 64:
+                _ = ctx.compile_function[lg.rope_d[64]]()
+            else:
+                _ = ctx.compile_function[lg.rope_d[128]]()
+        if self.graphs and not self.split:
+            if nq == 3:
+                _ = ctx.compile_function[lg.attn_scores_d[3]]()
+            elif nq == 4:
+                _ = ctx.compile_function[lg.attn_scores_d[4]]()
+            else:
+                _ = ctx.compile_function[lg.attn_scores_d[8]]()
+            _ = ctx.compile_function[g4k.attn_values_d]()
+        if not self.graphs:
+            if self.HD == 64:
+                _ = ctx.compile_function[lg.rope[64]]()
+            else:
+                _ = ctx.compile_function[lg.rope[128]]()
+        if not self.graphs and not self.split:
+            if nq == 3:
+                _ = ctx.compile_function[lg.attn_scores[3]]()
+            elif nq == 4:
+                _ = ctx.compile_function[lg.attn_scores[4]]()
+            else:
+                _ = ctx.compile_function[lg.attn_scores[8]]()
+            _ = ctx.compile_function[g4k.attn_values]()
         if synth:
             self.synthesize(dir)
         else:
@@ -234,11 +318,17 @@ struct Llama3(Movable):
 
     def proj(self, add: Bool, rows: Int, name: String, x: DeviceBuffer[DType.float32],
              y: DeviceBuffer[DType.float32], cols: Int) raises:
-        """y = W x (add: y += W x), with W the tensor `name` in fp16 or int4: a 64-lane workgroup a row."""
+        """y = W x (add: y += W x), with W the tensor `name` in fp16 or int4: a 64-lane workgroup a row (int4:
+        g4k.gemv_r's lanes a row unless LLAMA_GEMV=old)."""
         if self.q4:
             var q = self.words[name + ".q"]
             var s = self.halves[name + ".s"]
-            if add:
+            if self.rows_r:
+                if add:
+                    self.gemv_r[2](q, s, x, y, cols, rows)
+                else:
+                    self.gemv_r[0](q, s, x, y, cols, rows)
+            elif add:
                 self.ctx.enqueue_function[gemv_add_q4.gemv_add_q4](q, s, x, y, Int64(cols), grid_dim=rows, block_dim=64)
             else:
                 self.ctx.enqueue_function[gemv_q4.gemv_q4](q, s, x, y, Int64(cols), grid_dim=rows, block_dim=64)
@@ -247,24 +337,76 @@ struct Llama3(Movable):
         else:
             self.ctx.enqueue_function[gemv.gemv](self.halves[name], x, y, Int64(cols), grid_dim=rows, block_dim=64)
 
+    def gemv_r[EPI: Int](self, wq: DeviceBuffer[DType.uint32], ws: DeviceBuffer[DType.float16],
+                         x: DeviceBuffer[DType.float32], y: DeviceBuffer[DType.float32], cols: Int, rows: Int) raises:
+        """Y = W x (EPI 2: y += W x) for an int4 W of `rows` x `cols`, on g4k.gemv_r's lanes for that width."""
+        var log = g4k.lanes_for(cols)
+        if log == 6:
+            self.ctx.enqueue_function[g4k.gemv_r[6, EPI]](wq, ws, x, y, Int32(cols), Int32(rows), Float32(0),
+                                                          grid_dim=rows, block_dim=64)
+        elif log == 5:
+            self.ctx.enqueue_function[g4k.gemv_r[5, EPI]](wq, ws, x, y, Int32(cols), Int32(rows), Float32(0),
+                                                          grid_dim=groups(rows, 2), block_dim=64)
+        else:
+            self.ctx.enqueue_function[g4k.gemv_r[3, EPI]](wq, ws, x, y, Int32(cols), Int32(rows), Float32(0),
+                                                          grid_dim=groups(rows, 8), block_dim=64)
+
     def norm(self, x: DeviceBuffer[DType.float32], w: String, y: DeviceBuffer[DType.float32], rows: Int) raises:
         self.ctx.enqueue_function[lg.rmsnorm](x, self.halves[w], y, Int32(self.D), grid_dim=rows, block_dim=lg.T)
 
-    def rope(self, qkv: DeviceBuffer[DType.float32], l: Int, p0: Int, rows: Int) raises:
+    def rope(self, qkv: DeviceBuffer[DType.float32], l: Int, p0: Int, rows: Int, dev: Bool = False) raises:
         var scale = Float32(1.0 / sqrt(Float64(self.HD)))
         var g = Dim(groups((self.H + self.KVH) * self.HD // 2, 64), rows)
+        if dev:  # one row, at the position in dpos
+            if self.HD == 64:
+                self.ctx.enqueue_function[lg.rope_d[64]](qkv, self.floats["rope.cos"], self.floats["rope.sin"],
+                                                         self.kc[l], self.vc[l], self.kh[l], self.vh[l], self.dpos,
+                                                         Int32(self.H),
+                                                         Int32(self.KVH), Int32(self.QKV), scale, grid_dim=g,
+                                                         block_dim=64)
+            else:
+                self.ctx.enqueue_function[lg.rope_d[128]](qkv, self.floats["rope.cos"], self.floats["rope.sin"],
+                                                          self.kc[l], self.vc[l], self.kh[l], self.vh[l],
+                                                          self.dpos, Int32(self.H),
+                                                          Int32(self.KVH), Int32(self.QKV), scale, grid_dim=g,
+                                                          block_dim=64)
+            return
         if self.HD == 64:
             self.ctx.enqueue_function[lg.rope[64]](qkv, self.floats["rope.cos"], self.floats["rope.sin"], self.kc[l],
-                                                   self.vc[l], Int32(p0), Int32(self.H), Int32(self.KVH),
+                                                   self.vc[l], self.kh[l], self.vh[l], Int32(p0), Int32(self.H),
+                                                   Int32(self.KVH),
                                                    Int32(self.QKV), scale, grid_dim=g, block_dim=64)
         else:
             self.ctx.enqueue_function[lg.rope[128]](qkv, self.floats["rope.cos"], self.floats["rope.sin"], self.kc[l],
-                                                    self.vc[l], Int32(p0), Int32(self.H), Int32(self.KVH),
+                                                    self.vc[l], self.kh[l], self.vh[l], Int32(p0), Int32(self.H),
+                                                    Int32(self.KVH),
                                                     Int32(self.QKV), scale, grid_dim=g, block_dim=64)
 
-    def attention(self, l: Int, pos: Int) raises:
-        """att = attention of qkv's q (scaled) over the cache's positions 0 .. pos."""
+    def attention(self, l: Int, pos: Int, dev: Bool = False) raises:
+        """att = attention of qkv's q (scaled) over the cache's positions 0 .. pos (dev: the position in dpos, the
+        scores' grid for the whole cache)."""
         var nq = self.H // self.KVH
+        if self.split:
+            self.attention_split(l, pos, dev)
+            return
+        if dev:
+            var gd = groups(self.KVH * self.CAP, 64)
+            var kvh = Int32(self.KVH)
+            var hd = Int32(self.HD)
+            var cap = Int32(self.CAP)
+            if nq == 3:
+                self.ctx.enqueue_function[lg.attn_scores_d[3]](self.qkv, self.kc[l], self.scores, self.dpos, kvh, hd,
+                                                               cap, grid_dim=gd, block_dim=64)
+            elif nq == 4:
+                self.ctx.enqueue_function[lg.attn_scores_d[4]](self.qkv, self.kc[l], self.scores, self.dpos, kvh, hd,
+                                                               cap, grid_dim=gd, block_dim=64)
+            else:
+                self.ctx.enqueue_function[lg.attn_scores_d[8]](self.qkv, self.kc[l], self.scores, self.dpos, kvh, hd,
+                                                               cap, grid_dim=gd, block_dim=64)
+            self.ctx.enqueue_function[g4k.attn_values_d](self.scores, self.vc[l], self.att, self.dpos, Int32(0),
+                                                         Int32(nq), kvh, hd, cap, grid_dim=self.H * self.HD // 64,
+                                                         block_dim=64)
+            return
         var g = groups(self.KVH * (pos + 1), 64)
         var pp = Int32(pos)
         var kvh = Int32(self.KVH)
@@ -283,25 +425,125 @@ struct Llama3(Movable):
                                                    Int32(self.KVH), Int32(self.HD), Int32(self.CAP),
                                                    grid_dim=self.H * self.HD // 64, block_dim=64)
 
+    def load_split(self, dev: Bool) raises:
+        """Loads attention_split's kernels for this model's HD and query heads a KV head (dev: the dpos forms)."""
+        comptime for hd in range(2):
+            comptime HD = 64 << hd
+            comptime for qi in range(3):
+                comptime NQ = 3 if qi == 0 else (4 if qi == 1 else 8)
+                if self.HD == HD and self.H // self.KVH == NQ:
+                    if dev:
+                        if self.kv16:
+                            _ = self.ctx.compile_function[lg.attn_split16_d[HD, NQ]]()
+                        else:
+                            _ = self.ctx.compile_function[lg.attn_split_d[HD, NQ]]()
+                        _ = self.ctx.compile_function[lg.attn_merge_d[HD]]()
+                    else:
+                        if self.kv16:
+                            _ = self.ctx.compile_function[lg.attn_split16[HD, NQ]]()
+                        else:
+                            _ = self.ctx.compile_function[lg.attn_split[HD, NQ]]()
+                        _ = self.ctx.compile_function[lg.attn_merge[HD]]()
+
+    def attention_split(self, l: Int, pos: Int, dev: Bool) raises:
+        """att = attention over positions 0 .. pos, split into chunks of lg.CH positions (lg.attn_split, over the fp16
+        cache unless LLAMA_KV16=0), then merged (lg.attn_merge). dev: the position in dpos, the grid over every chunk
+        of the cache."""
+        var chunks = self.CAP // lg.CH if dev else pos // lg.CH + 1
+        var g = Dim(chunks, self.KVH)
+        var kvh = Int32(self.KVH)
+        var cap = Int32(self.CAP)
+        var pp = Int32(pos)
+        comptime for hd in range(2):
+            comptime HD = 64 << hd
+            comptime for qi in range(3):
+                comptime NQ = 3 if qi == 0 else (4 if qi == 1 else 8)
+                if self.HD == HD and self.H // self.KVH == NQ:
+                    if dev and self.kv16:
+                        self.ctx.enqueue_function[lg.attn_split16_d[HD, NQ]](self.qkv, self.kh[l], self.vh[l],
+                                                                             self.po, self.pml, self.dpos, kvh, cap,
+                                                                             grid_dim=g, block_dim=64)
+                    elif dev:
+                        self.ctx.enqueue_function[lg.attn_split_d[HD, NQ]](self.qkv, self.kc[l], self.vc[l], self.po,
+                                                                           self.pml, self.dpos, kvh, cap,
+                                                                           grid_dim=g, block_dim=64)
+                    elif self.kv16:
+                        self.ctx.enqueue_function[lg.attn_split16[HD, NQ]](self.qkv, self.kh[l], self.vh[l], self.po,
+                                                                           self.pml, pp, kvh, cap, grid_dim=g,
+                                                                           block_dim=64)
+                    else:
+                        self.ctx.enqueue_function[lg.attn_split[HD, NQ]](self.qkv, self.kc[l], self.vc[l], self.po,
+                                                                         self.pml, pp, kvh, cap, grid_dim=g,
+                                                                         block_dim=64)
+                    if dev:
+                        self.ctx.enqueue_function[lg.attn_merge_d[HD]](self.po, self.pml, self.att, self.dpos, cap,
+                                                                       grid_dim=self.H, block_dim=64)
+                    else:
+                        self.ctx.enqueue_function[lg.attn_merge[HD]](self.po, self.pml, self.att, pp, cap,
+                                                                     grid_dim=self.H, block_dim=64)
+
     def forward(self, token: Int, pos: Int) raises:
-        """Enqueues one token at position `pos`; its logits end in `self.logits`."""
+        """Enqueues one token at position `pos`; its logits end in `self.logits`, their argmax in tokd[0]."""
+        self.embed(token)
+        self.body(pos, False)
+
+    def embed(self, token: Int) raises:
+        """x = the token's embedding row."""
+        self.ctx.enqueue_function[lg.embed](self.halves["embed." + String(token // self.CROWS)], self.x,
+                                            Int32(token % self.CROWS), Int32(self.D), grid_dim=groups(self.D, 64),
+                                            block_dim=64)
+
+    def decode(mut self, token: Int, pos: Int) raises:
+        """Forward() for a generated token, its argmax in tokd[0]: with graphs, everything after the embedding is
+        recorded by the second call and replayed from the third (the first runs as usual)."""
+        if pos >= self.CAP:
+            raise Error("positions beyond " + String(self.CAP))
+        if not self.graphs:
+            self.forward(token, pos)
+            return
+        var hp: List[Int32] = [Int32(pos), 0, 0, 0]
+        self.ctx.enqueue_copy(self.dpos, hp.unsafe_ptr())
+        self.ctx.synchronize()
+        self.embed(token)
+        if self.graph > 0:
+            if self.lib.call["M_driver_vulkan_graph_launch", Int32](Int32(self.graph), Int32(1)) != 0:
+                raise Error("M_driver_vulkan_graph_launch failed")
+            return
+        if self.graph == 0:
+            self.body(pos, True)
+            self.graph = -1
+            return
+        if self.lib.call["M_driver_vulkan_graph_begin", Int32]() != 0:
+            raise Error("M_driver_vulkan_graph_begin failed")
+        self.body(pos, True)
+        var g = self.lib.call["M_driver_vulkan_graph_end", Int32]()
+        if g <= 0:
+            raise Error("M_driver_vulkan_graph_end failed")
+        self.graph = Int(g)
+
+    def body(self, pos: Int, dev: Bool) raises:
+        """The layers, the head and the argmax for the embedded token in x at `pos` (dev: pos from dpos)."""
         var ctx = self.ctx
         var D = self.D
-        ctx.enqueue_function[lg.embed](self.halves["embed." + String(token // self.CROWS)], self.x,
-                                       Int32(token % self.CROWS), Int32(D), grid_dim=groups(D, 64), block_dim=64)
         for l in range(self.L):
             var p = "l" + String(l) + "."
             self.norm(self.x, p + "attn_norm", self.xn, 1)
             self.proj(False, self.QKV, p + "wqkv", self.xn, self.qkv, D)
-            self.rope(self.qkv, l, pos, 1)
-            self.attention(l, pos)
+            self.rope(self.qkv, l, pos, 1, dev)
+            self.attention(l, pos, dev)
             self.proj(True, D, p + "wo", self.att, self.x, self.H * self.HD)
             self.norm(self.x, p + "mlp_norm", self.xn, 1)
-            self.proj(False, 2 * self.F, p + "wgu", self.xn, self.gu, D)
-            ctx.enqueue_function[lk.silu_mul](self.gu, self.act, Int32(self.F), Int32(1),
-                                              grid_dim=groups(self.F, 64), block_dim=64)
+            if self.q4 and self.rows_r and g4k.lanes_for(D) == 6:  # silu(gate) * up from one launch
+                ctx.enqueue_function[g4k.gate_up_r[6, True]](self.words[p + "wgu.q"], self.halves[p + "wgu.s"],
+                                                             self.xn, self.act, Int32(D), Int32(self.F),
+                                                             grid_dim=self.F, block_dim=64)
+            else:
+                self.proj(False, 2 * self.F, p + "wgu", self.xn, self.gu, D)
+                ctx.enqueue_function[lk.silu_mul](self.gu, self.act, Int32(self.F), Int32(1),
+                                                  grid_dim=groups(self.F, 64), block_dim=64)
             self.proj(True, D, p + "wdown", self.act, self.x, self.F)
         self.head()
+        ctx.enqueue_function[g4k.argmax](self.logits, Int32(self.V), self.tokd, Int32(0), grid_dim=1, block_dim=256)
 
     def head(self) raises:
         """The logits of `self.x`: the final norm, then the head (the tied embedding; int4: its own copy)."""
@@ -447,8 +689,8 @@ struct Llama3(Movable):
 
     def layer_q(mut self, l: Int, n: Int, rows: Int, xr: DeviceBuffer[DType.float32],
                 qkvr: DeviceBuffer[DType.float32], attr: DeviceBuffer[DType.float32],
-                pscores: DeviceBuffer[DType.float32], qp: DeviceBuffer[DType.float32]) raises:
-        """A layer of the prompt with LLAMA_GEMM=q, the glue fused: the norms write the projections' packed fp16 X
+                pscores: DeviceBuffer[DType.float32], qp: DeviceBuffer[DType.float32], p0: Int = 0) raises:
+        """A layer of the prompt (its rows at positions p0 ..) with LLAMA_GEMM=q, the glue fused: the norms write the projections' packed fp16 X
         (lg.rmsnorm_pack), o's and down's partials are added into the residual stream (lkh.sum_parts_add), and gate|up's
         into silu(gate) up packed for down (lkh.swiglu_pack_t); q and k^T also go to p_scores_packed's layouts
         (lg.rope_pack)."""
@@ -466,14 +708,16 @@ struct Llama3(Movable):
         var g = Dim(groups((H + self.KVH) * self.HD // 2, 64), n)
         if self.HD == 64:
             ctx.enqueue_function[lg.rope_pack[64]](qkvr, self.floats["rope.cos"], self.floats["rope.sin"], self.kc[l],
-                                                   self.vc[l], qp, Int32(H), Int32(self.KVH), Int32(self.QKV),
-                                                   Int32(rows), scale, grid_dim=g, block_dim=64)
+                                                   self.vc[l], self.kh[l], self.vh[l], qp, Int32(H), Int32(self.KVH),
+                                                   Int32(self.QKV),
+                                                   Int32(rows), scale, Int32(p0), grid_dim=g, block_dim=64)
         else:
             ctx.enqueue_function[lg.rope_pack[128]](qkvr, self.floats["rope.cos"], self.floats["rope.sin"], self.kc[l],
-                                                    self.vc[l], qp, Int32(H), Int32(self.KVH), Int32(self.QKV),
-                                                    Int32(rows), scale, grid_dim=g, block_dim=64)
+                                                    self.vc[l], self.kh[l], self.vh[l], qp, Int32(H),
+                                                    Int32(self.KVH), Int32(self.QKV),
+                                                    Int32(rows), scale, Int32(p0), grid_dim=g, block_dim=64)
         self.tick("rope")
-        self.attention_p(l, n, rows, qp, attr, pscores)
+        self.attention_p(l, n, rows, qp, attr, pscores, p0)
         self.tick("attention")
         ctx.enqueue_function[lkh.pack_t](attr, xa32, Int32(H * self.HD), grid_dim=Dim(H * self.HD // 64, rows // 64),
                                          block_dim=256)
@@ -712,30 +956,131 @@ struct Llama3(Movable):
         self.tick("attention")
 
     def attention_p(mut self, l: Int, n: Int, rows: Int, qp: DeviceBuffer[DType.float32],
-                    attr: DeviceBuffer[DType.float32], pscores: DeviceBuffer[DType.float32]) raises:
+                    attr: DeviceBuffer[DType.float32], pscores: DeviceBuffer[DType.float32], p0: Int = 0) raises:
         """The prompt's attention on the matrix units (lg's p_scores, p_softmax, p_values: gemma4's kernels with the
-        scores [head][row][key] and a workgroup a score tile): S = Q K^T, each row's softmax, then P V, into attr."""
+        scores [head][row][key] and a workgroup a score tile): S = Q K^T, each row's softmax, then P V, into attr. The
+        rows are at positions p0 .. (a multiple of 64); their keys run from position 0."""
         var ctx = self.ctx
         var H = self.H
         var nq = Int32(H // self.KVH)
         var cap = Int32(self.CAP)
         var r = Int32(rows)
+        var a = Int32(p0)
+        var kb = (p0 + rows) // 64
         if self.HD == 64:
-            ctx.enqueue_function[lg.p_scores_packed[64]](qp, self.kc[l], pscores, nq, Int32(self.KVH), r, cap,
-                                                         grid_dim=Dim(rows // 64, H, rows // 64), block_dim=64)
+            ctx.enqueue_function[lg.p_scores_packed[64]](qp, self.kc[l], pscores, nq, Int32(self.KVH), r, cap, a,
+                                                         grid_dim=Dim(rows // 64, H, kb), block_dim=64)
         else:
-            ctx.enqueue_function[lg.p_scores_packed[128]](qp, self.kc[l], pscores, nq, Int32(self.KVH), r, cap,
-                                                          grid_dim=Dim(rows // 64, H, rows // 64), block_dim=64)
+            ctx.enqueue_function[lg.p_scores_packed[128]](qp, self.kc[l], pscores, nq, Int32(self.KVH), r, cap, a,
+                                                          grid_dim=Dim(rows // 64, H, kb), block_dim=64)
         self.tick("attention: Q K^T")
-        ctx.enqueue_function[lg.p_softmax](pscores, Int32(n), r, cap, grid_dim=Dim(H, rows), block_dim=64)
+        ctx.enqueue_function[lg.p_softmax](pscores, Int32(n), r, cap, a, grid_dim=Dim(H, rows), block_dim=64)
         self.tick("attention: softmax")
         if self.HD == 64:
-            ctx.enqueue_function[lg.p_values[64]](pscores, self.vc[l], attr, nq, Int32(self.KVH), Int32(H), r, cap,
+            ctx.enqueue_function[lg.p_values[64]](pscores, self.vc[l], attr, nq, Int32(self.KVH), Int32(H), r, cap, a,
                                                   grid_dim=Dim(rows // 64, H), block_dim=64)
         else:
-            ctx.enqueue_function[lg.p_values[128]](pscores, self.vc[l], attr, nq, Int32(self.KVH), Int32(H), r, cap,
+            ctx.enqueue_function[lg.p_values[128]](pscores, self.vc[l], attr, nq, Int32(self.KVH), Int32(H), r, cap, a,
                                                    grid_dim=Dim(rows // 64, H * 2), block_dim=64)
         self.tick("attention: P V")
+
+    def layer_u(mut self, l: Int, p0: Int, n: Int, rows: Int, xr: DeviceBuffer[DType.float32],
+                xnr: DeviceBuffer[DType.float32], qkvr: DeviceBuffer[DType.float32], attr: DeviceBuffer[DType.float32],
+                gur: DeviceBuffer[DType.float32], actr: DeviceBuffer[DType.float32], yr: DeviceBuffer[DType.float32],
+                pscores: DeviceBuffer[DType.float32]) raises:
+        """A layer of the prompt, each projection alone (pproj): n rows (padded to `rows`) at positions p0 .. p0 + n - 1,
+        attention on the matrix units over positions 0 .. p0 + row (gemma4's kernels, which take p0)."""
+        var ctx = self.ctx
+        var D = self.D
+        var H = self.H
+        var HD = self.HD
+        var nq = Int32(H // self.KVH)
+        var cap = Int32(self.CAP)
+        var a = Int32(p0)
+        var p = "l" + String(l) + "."
+        self.norm(xr, p + "attn_norm", xnr, rows)
+        self.tick("norms")
+        self.pproj(self.QKV, D, p + "wqkv", xnr, qkvr, rows, "q/k/v")
+        self.rope(qkvr, l, p0, n)
+        self.tick("rope")
+        if HD == 64:
+            ctx.enqueue_function[g4k.p_scores_mma[64]](qkvr, self.kc[l], pscores, a, Int32(0), nq,
+                                                       Int32(self.KVH), Int32(self.QKV), Int32(H), cap,
+                                                       grid_dim=Dim(rows // 64, H), block_dim=64)
+        else:
+            ctx.enqueue_function[g4k.p_scores_mma[128]](qkvr, self.kc[l], pscores, a, Int32(0), nq,
+                                                        Int32(self.KVH), Int32(self.QKV), Int32(H), cap,
+                                                        grid_dim=Dim(rows // 64, H), block_dim=64)
+        ctx.enqueue_function[g4k.p_softmax](pscores, a, Int32(n), Int32(0), Int32(H), cap,
+                                            grid_dim=Dim(H, rows), block_dim=64)
+        if HD == 64:
+            ctx.enqueue_function[g4k.p_values_mma[64]](pscores, self.vc[l], attr, a, Int32(0), nq,
+                                                       Int32(self.KVH), Int32(H), cap,
+                                                       grid_dim=Dim(rows // 64, H), block_dim=64)
+        else:
+            ctx.enqueue_function[g4k.p_values_mma[128]](pscores, self.vc[l], attr, a, Int32(0), nq,
+                                                        Int32(self.KVH), Int32(H), cap,
+                                                        grid_dim=Dim(rows // 64, H * 2), block_dim=64)
+        self.tick("attention")
+        self.pproj(D, H * HD, p + "wo", attr, yr, rows, "o")
+        ctx.enqueue_function[lg.p_add](xr, yr, Int32(n * D), grid_dim=groups(n * D, 256), block_dim=256)
+        self.tick("adds")
+        self.norm(xr, p + "mlp_norm", xnr, rows)
+        self.tick("norms")
+        self.pproj(2 * self.F, D, p + "wgu", xnr, gur, rows, "gate/up")
+        ctx.enqueue_function[lk.silu_mul](gur, actr, Int32(self.F), Int32(rows),
+                                          grid_dim=groups(rows * self.F, 64), block_dim=64)
+        self.tick("silu")
+        self.pproj(D, self.F, p + "wdown", actr, yr, rows, "down")
+        ctx.enqueue_function[lg.p_add](xr, yr, Int32(n * D), grid_dim=groups(n * D, 256), block_dim=256)
+        self.tick("adds")
+
+    def prefill_chunks(mut self, tokens: List[Int]) raises:
+        """A prompt longer than pch rows: pch rows at a time (the last padded to 128), each chunk's layers at its
+        position (layer_q with LLAMA_GEMM=q, else layer_u); then the last row's logits in `self.logits`."""
+        var ctx = self.ctx
+        var D = self.D
+        var H = self.H
+        var HD = self.HD
+        var n = len(tokens)
+        var R = self.pch
+        var xr = ctx.enqueue_create_buffer[DType.float32](R * D)
+        var xnr = ctx.enqueue_create_buffer[DType.float32](R * D)
+        var qkvr = ctx.enqueue_create_buffer[DType.float32](R * self.QKV)
+        var attr = ctx.enqueue_create_buffer[DType.float32](R * H * HD)
+        var gur = ctx.enqueue_create_buffer[DType.float32](R * 2 * self.F)
+        var actr = ctx.enqueue_create_buffer[DType.float32](R * self.F)
+        var yr = ctx.enqueue_create_buffer[DType.float32](R * D)
+        var pscores = ctx.enqueue_create_buffer[DType.float32](R * H * self.CAP)
+        var qp = ctx.enqueue_create_buffer[DType.float32](R * H * HD if self.gemmq else 1)  # lg.rope_pack's q
+        if self.prof:
+            ctx.synchronize()
+            self.times = Dict[String, Float64]()
+            self.mark = Float64(perf_counter_ns()) / 1e6
+        var p0 = 0
+        var cnt = 0
+        while p0 < n:
+            cnt = min(R, n - p0)
+            var rows = groups(cnt, 128) * 128
+            xr.enqueue_fill(0)  # the padding rows
+            for t in range(cnt):
+                var tok = tokens[p0 + t]
+                ctx.enqueue_function[lg.embed](self.halves["embed." + String(tok // self.CROWS)],
+                                               xr.create_sub_buffer[DType.float32](t * D, D),
+                                               Int32(tok % self.CROWS), Int32(D), grid_dim=groups(D, 64),
+                                               block_dim=64)
+            self.tick("embed")
+            for l in range(self.L):
+                if self.gemmq and self.fuse and not self.k850:
+                    self.layer_q(l, cnt, rows, xr, qkvr, attr, pscores, qp, p0)
+                else:
+                    self.layer_u(l, p0, cnt, rows, xr, xnr, qkvr, attr, gur, actr, yr, pscores)
+            p0 += cnt
+        ctx.enqueue_copy(self.x, xr.create_sub_buffer[DType.float32]((cnt - 1) * D, D))  # the last prompt row
+        self.head()
+        self.tick("head")
+        if self.prof:
+            self.report()
 
     def prefill(mut self, tokens: List[Int]) raises:
         """Enqueues the whole prompt at once, at positions 0 .. len(tokens) - 1 (padded to 128 rows): per layer the
@@ -748,6 +1093,9 @@ struct Llama3(Movable):
         var rows = groups(n, 128) * 128
         if rows > self.CAP:
             raise Error("prefill: " + String(rows) + " padded prompt rows > " + String(self.CAP))
+        if rows > self.pch:
+            self.prefill_chunks(tokens)
+            return
         var xr = ctx.enqueue_create_buffer[DType.float32](rows * D)
         var xnr = ctx.enqueue_create_buffer[DType.float32](rows * D)
         var qkvr = ctx.enqueue_create_buffer[DType.float32](rows * self.QKV)
@@ -784,8 +1132,6 @@ struct Llama3(Movable):
                                            xr.create_sub_buffer[DType.float32](t * D, D),
                                            Int32(tokens[t] % self.CROWS), Int32(D), grid_dim=groups(D, 64),
                                            block_dim=64)
-        var nq = Int32(H // self.KVH)
-        var cap = Int32(self.CAP)
         self.tick("embed")
         for l in range(self.L):
             if self.k850:
@@ -794,43 +1140,7 @@ struct Llama3(Movable):
             if self.gemmq and self.fuse:
                 self.layer_q(l, n, rows, xr, qkvr, attr, pscores, qp)
                 continue
-            var p = "l" + String(l) + "."
-            self.norm(xr, p + "attn_norm", xnr, rows)
-            self.tick("norms")
-            self.pproj(self.QKV, D, p + "wqkv", xnr, qkvr, rows, "q/k/v")
-            self.rope(qkvr, l, 0, n)
-            self.tick("rope")
-            if HD == 64:
-                ctx.enqueue_function[g4k.p_scores_mma[64]](qkvr, self.kc[l], pscores, Int32(0), Int32(0), nq,
-                                                           Int32(self.KVH), Int32(self.QKV), Int32(H), cap,
-                                                           grid_dim=Dim(rows // 64, H), block_dim=64)
-            else:
-                ctx.enqueue_function[g4k.p_scores_mma[128]](qkvr, self.kc[l], pscores, Int32(0), Int32(0), nq,
-                                                            Int32(self.KVH), Int32(self.QKV), Int32(H), cap,
-                                                            grid_dim=Dim(rows // 64, H), block_dim=64)
-            ctx.enqueue_function[g4k.p_softmax](pscores, Int32(0), Int32(n), Int32(0), Int32(H), cap,
-                                                grid_dim=Dim(H, rows), block_dim=64)
-            if HD == 64:
-                ctx.enqueue_function[g4k.p_values_mma[64]](pscores, self.vc[l], attr, Int32(0), Int32(0), nq,
-                                                           Int32(self.KVH), Int32(H), cap,
-                                                           grid_dim=Dim(rows // 64, H), block_dim=64)
-            else:
-                ctx.enqueue_function[g4k.p_values_mma[128]](pscores, self.vc[l], attr, Int32(0), Int32(0), nq,
-                                                            Int32(self.KVH), Int32(H), cap,
-                                                            grid_dim=Dim(rows // 64, H * 2), block_dim=64)
-            self.tick("attention")
-            self.pproj(D, H * HD, p + "wo", attr, yr, rows, "o")
-            ctx.enqueue_function[lg.p_add](xr, yr, Int32(n * D), grid_dim=groups(n * D, 256), block_dim=256)
-            self.tick("adds")
-            self.norm(xr, p + "mlp_norm", xnr, rows)
-            self.tick("norms")
-            self.pproj(2 * self.F, D, p + "wgu", xnr, gur, rows, "gate/up")
-            ctx.enqueue_function[lk.silu_mul](gur, actr, Int32(self.F), Int32(rows),
-                                              grid_dim=groups(rows * self.F, 64), block_dim=64)
-            self.tick("silu")
-            self.pproj(D, self.F, p + "wdown", actr, yr, rows, "down")
-            ctx.enqueue_function[lg.p_add](xr, yr, Int32(n * D), grid_dim=groups(n * D, 256), block_dim=256)
-            self.tick("adds")
+            self.layer_u(l, 0, n, rows, xr, xnr, qkvr, attr, gur, actr, yr, pscores)
         ctx.enqueue_copy(self.x, xr.create_sub_buffer[DType.float32]((n - 1) * D, D))  # the last prompt row
         self.head()
         self.tick("head")

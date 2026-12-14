@@ -36,7 +36,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 BUILD = ROOT / "build/llama"
 DEV = "/data/local/tmp/llama"
-MAXPOS = 512
+MAXPOS = 512  # positions the KV cache holds (--maxpos)
 sys.path.insert(0, str(HERE))
 from run import quantize4  # noqa: E402
 
@@ -81,7 +81,9 @@ def export_q4(snap, out):
     hd = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
     f16 = lambda t: t.to(torch.float16).contiguous()  # noqa: E731
     emb = f16(ck["model.embed_tokens.weight"])
-    assert "lm_head.weight" not in ck.where or torch.equal(f16(ck["lm_head.weight"]), emb), "untied head"
+    head = emb  # tied (Llama 3.2 1B, 3B); Llama 3.1 8B has its own lm_head
+    if "lm_head.weight" in ck.where and not torch.equal(f16(ck["lm_head.weight"]), emb):
+        head = f16(ck["lm_head.weight"])
     chunks = 1
     while emb.shape[0] % chunks or emb[: emb.shape[0] // chunks].numel() * 2 > 128 << 20:
         chunks += 1
@@ -115,7 +117,7 @@ def export_q4(snap, out):
             q4(f"l{l}.wdown", f16(ck[p + "mlp.down_proj.weight"]))
             print(f"export: layer {l}", end="\r", flush=True)
         put("final_norm", f16(ck["model.norm.weight"]).numpy())
-        for i, chunk in enumerate(emb.chunk(chunks)):
+        for i, chunk in enumerate(head.chunk(chunks)):
             q4(f"lm.{i}", chunk)
         rot = LlamaRotaryEmbedding(config=c)
         cos, sin = rot(torch.zeros(1, dtype=torch.float32), torch.arange(MAXPOS)[None])
@@ -132,6 +134,8 @@ def recipe(snap, model_dir, out):
     snap = pathlib.Path(snap)
     c = config(snap)
     ck = Checkpoint(snap)
+    if not c.tie_word_embeddings:
+        sys.exit("--recipe: the head here is the embedding's; an untied head (Llama 3.1 8B) needs the Mac's export")
     shards = sorted(set(ck.where.values()))
     base, heads = 0, {}
     for fn in shards:  # each shard's header, and where its data starts in the joined file
@@ -217,6 +221,8 @@ def main():
     ap.add_argument("--prompt", default="Explain in two sentences why the sky is blue.")
     ap.add_argument("--prompt-file")
     ap.add_argument("--max-new", type=int, default=48)
+    ap.add_argument("--maxpos", type=int, default=MAXPOS,
+                    help="positions the export's KV cache and RoPE tables hold (a multiple of 128)")
     ap.add_argument("--env", nargs="*", default=[], help="extra LLAMA_* settings for the phone (e.g. LLAMA_GEMM=q)")
     ap.add_argument("--export-only", action="store_true")
     ap.add_argument("--push", action="store_true", help="push weights.bin when the phone's differs")
@@ -226,6 +232,7 @@ def main():
     ap.add_argument("--no-build", action="store_true", help="run the llama3 already on the phone")
     ap.add_argument("--check", action="store_true", help="reference3.py: logits and teacher-forced tokens")
     a = ap.parse_args()
+    globals()["MAXPOS"] = a.maxpos
     model_dir = BUILD / f"{a.name}-q4"
     if not (model_dir / "manifest.txt").exists():
         export_q4(a.model, model_dir)

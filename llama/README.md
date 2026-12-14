@@ -308,6 +308,71 @@ whose matrix units reach 17.5 TFLOP/s. The 840 has none: its fp16 cooperative ma
 [adreno-gemm-worklog](https://github.com/adityaGoCT/adreno-gemm-worklog)). On the 840, AdrenoBLAS's own GEMMs (an fp16 ALU backend)
 reach 3.1–3.6 TFLOP/s, below these products' 4–5.6. The remaining gap here is to the 840's own ceiling.
 
+### Decode, and a 4,096-token context: Llama 3.2 1B, 3B and Llama 3.1 8B
+
+Gemma 4's decode work (`../gemma4/README.md`) carries over to `model3.mojo`, and the cache now holds 4,608 positions
+when the export asks for it (`run3.py --maxpos 4608`):
+- **Greedy argmax on the GPU** (`g4k.argmax`). A step sends back one token id, not 128,256 fp32 logits (513 KB). This
+  was the largest single win at 431 tokens: 2.2 ms on the 1B, 2.1 on the 3B.
+- **Lanes-a-row matrix-vector products** (`g4k.gemv_r`, 64 lanes a row). The int4 products run at 55–66 GB/s of a
+  69 GB/s read ceiling. silu(gate) × up is fused into gate/up's product (`g4k.gate_up_r[6, True]`).
+- **Split decode attention** (`lg.attn_split`, `lg.attn_merge`: flash decoding). A workgroup takes 64 positions of
+  one KV head, its 3–4 query heads at once. Its partial softmax sums go to a merge kernel, one workgroup per head. The
+  old scores-then-values pair read the cache at about 20 GB/s and grew with the context.
+- **An fp16 copy of the KV cache**, written by RoPE next to the fp32 one (`LLAMA_KV16=0` reads the fp32 one). Decode
+  attention reads half the bytes. At 4K on the 3B that is 470 MB a step instead of 940.
+- **Graph record/replay** of the step (`M_driver_vulkan_graph_*`, as Gemma's) is on, but it gains nothing here. The
+  launches are encoded faster than the GPU runs them. `LLAMA_GRAPH=0` turns it off.
+- **Prompts longer than 512 rows go in chunks of 512** (`LLAMA_PCH`). Each chunk runs the fused `layer_q` at its
+  position: `lg.rope_pack`, `p_scores_packed`, `p_softmax` and `p_values` take the chunk's first position. Its
+  scores cover every key up to the chunk's last row.
+
+`LLAMA_GEMV=old` and `LLAMA_ATTN=old` bring back the earlier kernels. `LLAMA_DECODE_LOGITS=<file>` saves every step's
+logits. The new model is [`unsloth/Llama-3.1-8B-Instruct`](https://huggingface.co/unsloth/Llama-3.1-8B-Instruct)
+(revision `4699cc75`, Meta's weights): 32 layers, hidden 4096, 32 query heads and 8 KV heads of 128, MLP 14,336, an
+untied head and llama3 RoPE scaling. `run3.py` exports it to 5.04 GB of int4.
+
+**Checks.**
+- **The 8B against `reference3.py`** (431 tokens, teacher-forced, int4 weights, fp16 cache): 48 of 48 greedy tokens.
+  The prompt's logits are within 0.17 (KL 1.8e-5); the decode steps' KL is at most 1.8e-4 (median 1.4e-6).
+- **fp16 vs fp32 cache:** the same tokens on the 1B and 3B at 431 (KL ≤ 2.6e-6) and on the 3B at 4K (KL ≤ 2e-6).
+- **Split vs old attention:** within 1.8e-5.
+- **The prompt pass:** the 431-token prompt's logits are within 2.9e-6 of the commit before. At 4K, chunks of 512 and
+  1024 give identical logits. Against the unfused chunked pass, the same 48 tokens (KL 1.6e-4).
+
+**Timings.** A QDC SM8850 QRD (Adreno 840), Mojo with `LLAMA_GEMM=q`, three runs each, each after the GPU cooled to
+45 °C. A row is the program's own mean over the 47 steps after the first token. llama.cpp is b8e1f3f with `-ngl 99`,
+`llama-bench` `tg64` at the same depth, with and without Qualcomm's OpenCL kernel library ("lib"). That library's
+licence allows benchmarking.
+
+| decode | Mojo, before | **Mojo** | llama.cpp (no lib, fa 1 / lib, fa 0 / lib, fa 1) |
+|---|---|---|---|
+| Llama 3.2 1B, 431 tokens | 15.4 ms (65.0 tokens/s) | **12.1–12.2 ms (82 tokens/s)**¹ | 63.7 / 64.7 / 62.1 tokens/s |
+| Llama 3.2 3B, 431 tokens | 35.3–37.5 ms (27.7 tokens/s) | **29.7–30.0 ms (33.5 tokens/s)** | 29.1 / 28.1 / 29.0 tokens/s |
+| Llama 3.2 3B, 4,096 tokens | 87.6 ms (11.4 tokens/s)² | **37.0–37.4 ms (27.0 tokens/s)** | 24.1 / 20.0 / 23.9 tokens/s |
+| Llama 3.1 8B, 4,096 tokens | 131.0 ms (7.6 tokens/s)² | **73.2–74.0 ms (13.6 tokens/s)** | not yet measured |
+
+¹ Two of the three runs. The first run after installing the binary compiled a shader on its second step (173 ms),
+so its mean is 15.5 ms; its median step is 11.8, the same as the other two runs.
+² This build with `LLAMA_ATTN=old` (the old attention kernels, fp32 cache). The commit before was not run at 4K.
+
+At 4K the fp32 cache gives 45.2 ms on the 3B and 82.6 ms on the 8B (one run each; median steps 44.3 and 78.9).
+The fp16 copy saves 8 ms a step on the 3B and 6–9 ms on the 8B. From 431 to 4,096 positions the 3B's step grows by
+7.3 ms for 420 MB more cache read: 57 GB/s.
+
+| 4,096-token prompt | Mojo | llama.cpp `pp4096` (no lib, fa 1 / lib, fa 0 / lib, fa 1) |
+|---|---|---|
+| Llama 3.2 3B | **15.1–15.6 s (263–272 tokens/s)**; 28.3 s with the unfused chunks | 9.2 / 10.7 / 6.6 s (444 / 382 / 624 tokens/s) |
+| Llama 3.1 8B | **35.4–36.8 s (111–116 tokens/s)** | not yet measured |
+
+The 431-token prompts are unchanged on this phone: 353–359 ms on the 1B and 948–959 ms on the 3B.
+
+The 4K prompt is where llama.cpp stays ahead. On the 3B (`LLAMA_PROFILE=1`) attention takes 8.7 s of 16.9: Q K^T 2.8,
+softmax 2.1, P V 3.9. The products take 6.6. Those three attention kernels write and read a full score matrix in
+fp32. A flash-attention prompt kernel (scores kept on chip) is the next step. The answer to the 4K prompt
+(`prompts/long4k.txt`: the start of `BLOG-COOPMAT.md`, then "Summarize the text above in three sentences.") starts
+"The author of the text has successfully…" on the 3B.
+
 ### A/B against GLSL: what the route through LLVM IR cost
 
 The stock driver first ran this model at 1,392 ms/token, 4.9x slower than now. To see whether the
@@ -365,7 +430,12 @@ $PY llama/run.py --model <snapshot dir> --runner mojo --prefill --quant q4 --pro
     --env LLAMA_GEMM=q                                                 # prefill on fp16 cooperative matrices
 $PY llama/run3.py --model <Llama-3.2-3B-Instruct snapshot> --export-only   # build/llama/llama3b-q4 (2.50 GB)
 $PY llama/run3.py --model <snapshot> --prompt-file llama/prompts/long.txt --check [--env LLAMA_GEMM=q]
+$PY llama/run3.py --model <Llama-3.1-8B-Instruct snapshot> --name llama8b4k --maxpos 4608 --push \
+    --prompt-file llama/prompts/long4k.txt --env LLAMA_GEMM=q             # 4,608 positions, 4,096-token prompt
 ```
+
+`prompts/long4k.txt` is 4,096 tokens with Llama 3.1's chat template. Llama 3.2's template inserts today's date, so the
+count there moves by a token or two with the date (4,096 on 14 December 2026).
 
 `--backend native` compiles the kernels with a source-built Mojo that has the `adreno710` Vulkan
 target ([Native SPIR-V target](../README.md#native-spir-v-target)): 283.6 ms/token, 48 of 48 tokens.
@@ -376,4 +446,5 @@ to `build/llama/` and the phone copy to `/data/local/tmp/llama/<model>`.
 ## Limits
 
 Batch 1, greedy only, 512 positions, fp16 weights (2.47 GB on the phone), the prompt processed
-token by token (batched with `--prefill`, Adreno 8xx only), the tokenizer on the Mac.
+token by token (batched with `--prefill`, Adreno 8xx only), the tokenizer on the Mac. `model3.mojo` keeps the fp32 KV cache
+for the prompt's attention next to decode's fp16 copy: 1.8 GB for the 8B at 4,608 positions.

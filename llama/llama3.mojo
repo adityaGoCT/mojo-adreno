@@ -85,6 +85,11 @@ def main() raises:
         print("prefill best of", preps, ":", round(best, 1), "ms,", round(Float64(len(prompt)) * 1e3 / best, 1),
               "tokens/s")
     var tok = prompt[0]
+    var tokh = List[Int32](length=4, fill=0)
+    var dlog_path = getenv("LLAMA_DECODE_LOGITS")  # every decode step's logits, appended (checks)
+    var dlog = FileHandle()
+    if dlog_path:
+        dlog = open(dlog_path, "w")
     var ngen = 0
     var t0 = now_ms()
     var tgen = 0.0
@@ -92,12 +97,31 @@ def main() raises:
         var ts = now_ms()
         if prefill and p == len(prompt) - 1:
             model.prefill(prompt)
+        elif p >= len(prompt):
+            model.decode(tok, p)  # its greedy token in model.tokd (recorded and replayed: model3's decode())
         else:
-            if p < len(prompt):
-                tok = prompt[p]
+            tok = prompt[p]
             model.forward(tok, p)
         if p < len(prompt) - 1:
             continue  # the prompt's launches run on while the next token's are enqueued
+        if p >= len(prompt):
+            ctx.enqueue_copy(tokh.unsafe_ptr(), model.tokd)
+            if dlog_path:
+                ctx.enqueue_copy(logits.unsafe_ptr(), model.logits)
+            ctx.synchronize()
+            if dlog_path:
+                dlog.write_bytes(Span(unsafe_ptr=logits.unsafe_ptr().unsafe_bitcast[UInt8](), length=V * 4))
+            var ms = now_ms() - ts
+            tgen += ms
+            tok = Int(tokh[0])
+            print("tok", tok, round(ms, 1))
+            ngen += 1
+            var stop = ngen >= max_new
+            for e in eos:
+                stop = stop or tok == e
+            if stop:
+                break
+            continue
         ctx.enqueue_copy(logits.unsafe_ptr(), model.logits)
         ctx.synchronize()
         if p == len(prompt) - 1:
@@ -123,6 +147,8 @@ def main() raises:
             stop = stop or tok == e
         if stop:
             break
+    if dlog_path:
+        dlog.close()
     if ngen > 1:
         print("decode:", ngen - 1, "tokens,", round(tgen / Float64(ngen - 1), 1), "ms/token (" +
               String(round(Float64(ngen - 1) * 1e3 / tgen, 2)) + " tokens/s)")
