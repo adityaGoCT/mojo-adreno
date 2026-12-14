@@ -8,6 +8,10 @@
 #     GEMMA4_EOS=1,106        stop after one of these tokens
 #     GEMMA4_PREFILL=1        the prompt in batches (Gemma4.prefill); otherwise a token at a time
 #     GEMMA4_GEMM=q           the batches' projections on fp16 cooperative matrices (lfm2/kernels/lkh.mojo's gemm_hq)
+#     GEMMA4_PRUNE=0          every prompt row through the KV-shared layers (default: the last row only, as llama.cpp)
+#     GEMMA4_GEMV=g4k         decode's int4 matrix-vector products a row a workgroup (default: g4k.gemv_r's lanes a row)
+#     GEMMA4_GRAPH=0          each decode step's launches encoded again (default, with a plugin that has
+#                             M_driver_vulkan_graph_*: the step recorded once and replayed)
 #
 # Greedy decode; the argmax is the GPU's. Prints "tok <id> <ms>" per generated token and the prompt's and decode's
 # times on the phone's clock.
@@ -93,8 +97,11 @@ def main() raises:
         if stop:
             break
         var ts = now_ms()
-        model.upload(P + i, [t])
-        model.step(P + i)
+        if model.graphs:
+            model.decode(P + i, t)
+        else:
+            model.upload(P + i, [t])
+            model.step(P + i)
         ctx.enqueue_copy(tok.unsafe_ptr(), model.tok)
         ctx.synchronize()
         ms = now_ms() - ts

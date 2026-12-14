@@ -6,7 +6,9 @@ submission's latency too, so the sum exceeds a normal step's time.
 
   build/vla/venv/bin/python gemma4/step_profile.py --model e2b [--storage int8] [--tokens 4] [--prefill]
 
-The decode profile runs after run.py's default prompt (batched), the prefill profile on prompts/long.txt.
+The decode profile runs after run.py's default prompt (batched), the prefill profile on prompts/long.txt, with every
+row through every layer (GEMMA4_PRUNE=0: the launch order below). Decode steps are encoded every time
+(GEMMA4_GRAPH=0): a replayed graph's launches are not profiled one by one.
 """
 
 import argparse
@@ -48,7 +50,7 @@ def main():
     local.write_text(" ".join(map(str, ids)) + "\n")
     subprocess.run(["adb", "push", str(local), f"{d}/prof.ids"], check=True, capture_output=True)
     L = int(re.search(r" L (\d+) ", (sdir / "manifest.txt").read_text()).group(1))
-    subprocess.run(["adb", "shell", f"cd {PHONE}/gemma4; GEMMA4_PREFILL=1 VK_SERVER_PROFILE=2 "
+    subprocess.run(["adb", "shell", f"cd {PHONE}/gemma4; GEMMA4_PREFILL=1 GEMMA4_PRUNE=0 GEMMA4_GRAPH=0 VK_SERVER_PROFILE=2 "
                     f"MODULAR_DRIVER_PLUGINS=vulkan@{PHONE}/gemma4/libM_driver_vulkan.so ./gemma4 {d} "
                     f"{ckpt} {a.tokens} @{d}/prof.ids > {d}/prof.log "
                     f"2>&1; echo exit $? >> {d}/prof.log"], check=True)

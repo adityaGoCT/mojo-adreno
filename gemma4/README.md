@@ -42,6 +42,8 @@ phone's tokens; first difference: position 58); mean KL(bf16 || int8) 0.0116
 | Decode, int8 | **41.1 ms a token (24.3 tokens/s)** | **83.0 ms a token (12.0 tokens/s)** |
 | A 960-token prompt, batched prefill, int4 / int8 | **2.36 / 2.44 s** (int4: 406 tokens/s, 13× a token at a time) | **4.71 / 4.76 s** (204 tokens/s, 15×) |
 | The same, projections on fp16 cooperative matrices ([`GEMMA4_GEMM=q`](#on-fp16-cooperative-matrices-gemma4_gemmq)), int4 / int8 | **1.41 / 1.43 s** (678 tokens/s) | **2.45 s** (int4; 393 tokens/s) |
+| The same, KV-shared layers on the last row only ([pruned](#kv-shared-layers-on-the-last-row-only), the default), int4, on a QDC QRD (1.53 s unpruned there) | **0.55 s** (1,760 tokens/s) | not measured yet |
+| Decode, int4, on that QRD after the 960-token prompt: [lanes a row](#lanes-a-row-for-the-int4-products) and the step [recorded and replayed](#a-recorded-step-replayed) (the defaults; 29.7–30.0 ms before) | **26.2–26.3 ms a token (38.1 tokens/s)** | not measured yet |
 | On the GPU, int4 / int8 | 1.21 / 2.15 GB | 2.47 / 4.46 GB |
 | bf16's greedy choice agrees, int4 → int8 (short, long prompt) | 42 of 47 → 53 of 54, 49 of 64 → 64 of 64 | 39 of 48 → 52 of 52, 55 of 64 → 64 of 64 |
 
@@ -146,7 +148,9 @@ KV cache are fp32. The cache holds 2048 positions; only the 15 (E2B) or 24 (E4B)
 
 ## Prefill
 
-`Gemma4.prefill` runs the prompt in batches of up to 512 rows (`GEMMA4_PREFILL`, `run.py --prefill`):
+`Gemma4.prefill` runs the prompt in batches of up to 512 rows (`GEMMA4_PREFILL`, `run.py --prefill`). Only the
+layers with their own K/V run on every row; the KV-shared layers after them run on the last row alone
+([below](#kv-shared-layers-on-the-last-row-only)). In a batch:
 - **Projections** are one matrix product each on the matrix units: llama's `p_gemm_q4`, which unpacks int4 into fp32 in
   shared memory and multiplies on KHR cooperative matrices (fp32, 64 × 64 × 8). The export's layout is already its
   layout. An int8 matrix goes to `kernels/p_gemm_q8.mojo`, the same kernel unpacking int8.
@@ -173,6 +177,37 @@ little above a normal run's total):
 | **total** | **2.44 s** (a normal run: 2.36 s) | **4.85 s** (4.71 s) |
 
 The int4 projections are 80–86% of a prompt. They run at the rate `p_gemm_q4` reaches for Llama (1.7–2.1 TFLOP/s).
+
+### KV-shared layers on the last row only
+
+Layers 15–34 of E2B (24–41 of E4B) compute no K or V: they read layers 13 and 14's caches. A prompt row's output
+from those layers therefore reaches nothing but that row's own logits, and a prompt needs only its last row's. So
+batches before the last stop after the last layer with its own K/V, and the last batch runs the KV-shared layers for
+its last row alone, through `step()`'s layer (`Gemma4.layer`): matrix-vector products on fp32 activations, as every
+generated token takes them. llama.cpp's Gemma 4 graph prunes the same rows (upstream PR #31356).
+`GEMMA4_PRUNE=0` runs every row through every layer, as before.
+
+In E2B those layers hold 70% of the projections' multiply-adds per row (their MLPs are 12,288 wide, against 6,144),
+in E4B 42%. On a QDC SM8850 QRD (Adreno 840, Android 16), E2B int4, the post (960 tokens), `GEMMA4_GEMM=q`, one
+warm-up then three runs, each after the GPU cooled to 45 °C:
+
+| | Prompt | Decode |
+|---|---|---|
+| Before (the previous build) | 1.529–1.534 s | 30.4–31.0 ms/token |
+| This build, `GEMMA4_PRUNE=0` | 1.531–1.534 s | 30.5–31.3 ms/token |
+| **This build, pruned** | **0.544–0.548 s (2.8×, 1,760 tokens/s)** | 30.4–30.6 ms/token |
+| llama.cpp b8e1f3f (Qualcomm's OpenCL branch), Q4_0, `llama-bench -p 960 -fa 1` | 0.594 s (1,617 tokens/s) | |
+| The same with Qualcomm's binary kernel library | 0.502 s (1,911 tokens/s) | |
+
+Checks, 16 greedy tokens and their logits:
+- `GEMMA4_PRUNE=0` is bit-identical to the previous build.
+- Pruned, the KV caches are unchanged (the layers that fill them are). Every decode row's logits are bit-identical,
+  and the greedy tokens are the same.
+- The prompt's own logits row moves by up to 0.41 (KL 2.8e-4) to the unpruned one. Against `reference.py` on the
+  same int4 weights, its KL is 9.9e-4, against 2.7e-4 unpruned. The decode rows' KL on the same check is median
+  7.5e-5, max 2.3e-3. The top-1 and top-10 match.
+
+E4B, and the Adreno 850's path (`LKH_850`), take the same code and are not yet measured.
 
 ### On fp16 cooperative matrices (`GEMMA4_GEMM=q`)
 
@@ -401,6 +436,61 @@ Where a decode step goes (`step_profile.py`: each launch submitted and waited fo
 The small launches each cost about the 0.1 ms floor here. Batched in a normal step, most of their cost disappears:
 the step is not much more than the int4 matrix-vector products.
 
+### Lanes a row for the int4 products
+
+A 64-lane workgroup a row (`gemv`, `head`, `gate_up_gelu`, `ple_gate`) reads E2B's 1536-weight rows, 768 bytes, in
+three 4-byte loads a lane. `g4k.gemv_r`, `gate_up_r` and `ple_gate_r` give a row 2^LOG lanes (`lanes_for`: 32 for
+rows of 1024-2047 weights, 64 from 2048, 8 below) and load 16 bytes (32 weights) a lane a step. They are the default
+for int4 matrices; `GEMMA4_GEMV=g4k` goes back, and int8 matrices keep the old kernels.
+
+`bench_gemv.mojo` times each of E2B's shapes on the GPU alone (launches in one submission, each on its own slice of a
+448 MB pool). On a QDC SM8850 QRD a plain 16-byte read of the pool runs at 68.7 GB/s:
+
+| Shape | a row a workgroup | lanes a row (`lanes_for`) |
+|---|---|---|
+| gate/up + GELU, f = 12288 (20 layers) | 332 µs, 60.5 GB/s | 321 µs, 62.5 GB/s (32 lanes) |
+| gate/up + GELU, f = 6144 (15 layers) | 172 µs, 58.4 GB/s | 159 µs, 63.1 GB/s |
+| head, 262144 × 1536 | 4.60 ms, 46.5 GB/s | **3.18 ms, 67.4 GB/s** |
+| down, 1536 × 12288 | 185 µs, 54.3 GB/s | 167 µs, 60.2 GB/s (64 lanes) |
+| o, 1536 × 2048 | 35.6 µs, 47.0 GB/s | 30.1 µs, 55.5 GB/s |
+| q/k/v, 2560 × 1536 | 44.5 µs, 46.9 GB/s | 36.6 µs, 57.0 GB/s |
+| per-layer projection, 1536 × 256 | 15.4 µs, 13.6 GB/s | 6.3 µs, 33.0 GB/s (8 lanes) |
+
+Every form matches the old kernel within 1e-6 of the largest output on random weights. In the model, E2B on the
+same QRD after the 960-token prompt, each run after the GPU cooled to 45 °C:
+
+| | Decode | One step on the GPU alone (one submission) |
+|---|---|---|
+| a row a workgroup (`GEMMA4_GEMV=g4k`) | 29.7–30.0 ms (33.5 tokens/s) | 28.2 ms |
+| **lanes a row** | **28.3–28.4 ms (35.3 tokens/s)** | 25.7 ms |
+
+The logits move by at most 3.2e-5 (the same tokens, the same KL to `reference.py`). A step saves 2.5 ms of GPU time
+but 1.45 ms of decode: the host takes 13 ms to record a step's 425 launches (about 30 µs each, more while it also
+submits), so the GPU now waits for it part of the time. E4B (64 lanes a row for its 2560-weight rows) is not yet
+measured.
+
+### A recorded step, replayed
+
+With a driver plugin that has `M_driver_vulkan_graph_*` (`driver/`, from e6eae59), `Gemma4.decode` runs the first
+step as usual, records the second, and from the third on replays it: one call, no launch encoded on the host. What
+changes between steps goes through device memory, written before each replay: the token's two embedding rows
+(`xin1`, `raw1`) and its position (`dpos`). The kernels that depend on the position read it from there
+(`g4k.qk_norm_rope_d`, `attn_scores_d`, `attn_values_d`), and the scores' grid covers the longest span (the
+512-position window, or the whole context in the full layers), its threads past this step's span doing nothing. The
+three are loaded with the model, not in the first step (that took 170 ms). `GEMMA4_GRAPH=0`, or a plugin without
+the calls, encodes every step as before.
+
+The same QRD, the 960-token prompt, 48 tokens generated (47 decode steps, the first two included), each run after
+the GPU cooled to 45 °C; the plugin built from `driver/` at e6eae59 or later:
+
+| | Decode |
+|---|---|
+| encoded each step (`GEMMA4_GRAPH=0`) | 28.1–28.4 ms (35.4 tokens/s) |
+| **replayed** | **26.2–26.3 ms (38.1 tokens/s)** |
+
+A replayed step takes 25.8–26.4 ms, the time the GPU needs for it alone (25.7 ms): decode no longer waits for the
+host. The first step takes 37 ms and the recorded one 31 ms. The logits are bit-identical to `GEMMA4_GRAPH=0`'s.
+
 ## Run it
 
 ```bash
@@ -439,7 +529,10 @@ on the `adb shell` line dropped the lab's bridge. Then it runs one plain command
 - **The rest of the prompt.** With the projections on fp16 cooperative matrices (`GEMMA4_GEMM=q`), attention and
   the row kernels are a larger share; `pack_x` could fuse into the norms and the GELU product that feed each
   projection.
-- **Fewer decode launches.** A quarter of a step's launches are single-workgroup norms and residual adds.
+- **Fewer decode launches.** A quarter of a step's launches are single-workgroup norms and residual adds; replayed,
+  they cost GPU time only (a few µs each between the matrix-vector products), so fusing them saves less than before.
+- **Speculative decoding.** A replayed step is at the GPU's time for reading the weights once; more tokens per read
+  (a drafter, as `../lfm2`'s DSpark) is what is left for decode.
 - **The Hexagon NPU for prefill**, as for π0's prefix (`../npu`).
 - **Images and audio.** The checkpoints hold vision and audio towers; only the text model runs here.
 
@@ -452,9 +545,10 @@ on the `adb shell` line dropped the lab's bridge. Then it runs one plain command
 | `convert.c` | `model.safetensors` to `gemma4.bin` (int4 with searched scales or int8, fp32 norms); macOS and Android, the same bytes |
 | `kernels/g4k.mojo` | decode kernels (int4 and int8 matrix-vector products, norms, RoPE, attention, per-layer inputs, soft-capped head, argmax) and prefill's row and attention kernels |
 | `kernels/p_gemm_q8.mojo` | prefill's int8 projections: `llama/kernels/prefill`'s `p_gemm_q4`, unpacking int8 |
-| `model.mojo` | the weights, the embedding rows from the checkpoint, `step()` (decode) and `prefill()` |
+| `model.mojo` | the weights, the embedding rows from the checkpoint, `step()`, `decode()` (recorded and replayed) and `layer()`, and `prefill()` |
 | `gemma4.mojo` | the program: prompt, greedy decode, logits for checking, the phone's timings |
 | `reference.py` | transformers' Gemma 4 text layers one at a time, on a storage's int4/int8 weights or bf16; `--selftest` against `Gemma4ForCausalLM` |
 | `run.py` | tokenize (chat template), run on the phone, decode the text, check against `reference.py` |
 | `step_profile.py` | time per kernel of a decode step or a prefill (`VK_SERVER_PROFILE=2`) |
+| `bench_gemv.mojo` | the int4 matrix-vector kernels on E2B's shapes, and the plain-read ceiling |
 | `prompts/long.txt` | the 960-token prompt: the start of this repo's Part 4 post, then "Summarize the text above in three sentences." |

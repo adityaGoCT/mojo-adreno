@@ -9,6 +9,7 @@
 # past num_hidden_layers - num_kv_shared_layers compute no K and V: they attend over the cache of the last earlier
 # layer of their type (sliding or full), which that layer filled earlier in the same step.
 from std.collections import Dict
+from std.ffi import OwnedDLHandle
 from std.math import sqrt
 from std.os import getenv
 from std.memory import bitcast
@@ -94,6 +95,18 @@ struct Gemma4(Movable):
     var ppa: DeviceBuffer[DType.float32]
     var pscores: DeviceBuffer[DType.float32]  # [PMAX rows, H, CAP + PAD keys]
     var gemmq: Bool  # GEMMA4_GEMM=q: prefill projections on lkh's fp16 cooperative matrices
+    var shared0: Int  # the first layer that reads an earlier layer's K/V cache (L if none)
+    var prune: Bool  # prefill runs layers shared0.. on the prompt's last row only (GEMMA4_PRUNE=0: on every row)
+    var rows_r: Bool  # int4 matrix-vector products on g4k's gemv_r family (GEMMA4_GEMV=g4k: gemv, a row a workgroup)
+    # decode() records one step and replays it (the driver plugin's M_driver_vulkan_graph_*; GEMMA4_GRAPH=0: off):
+    # the step reads its token's rows from xin1 / raw1 and its position from dpos, which the host writes before each
+    # replay; the position-dependent kernels are g4k's _d forms, with grids for the longest span.
+    var graphs: Bool
+    var lib: OwnedDLHandle  # the driver plugin (MODULAR_DRIVER_PLUGINS' path), for the graph calls
+    var graph: Int  # the recorded step's id; 0 before the first decode(), -1 after it (the second records)
+    var xin1: DeviceBuffer[DType.float32]
+    var raw1: DeviceBuffer[DType.float32]
+    var dpos: DeviceBuffer[DType.int32]
     var xa: DeviceBuffer[DType.float16]  # lkh's X: fp16 R tiles of up to PMAX rows of the widest k
     var part: DeviceBuffer[DType.float16]  # lkh's fp16 partial products, a K chunk each
 
@@ -150,6 +163,30 @@ struct Gemma4(Movable):
                     self.ple_offset = Int(f[2])
         if len(self.plan) != self.L or self.embed_offset < 0 or self.ple_offset < 0:
             raise Error("manifest.txt: layers or tables missing")
+        self.shared0 = self.L
+        for l in range(self.L - 1, -1, -1):
+            if self.plan[l].src != l:
+                self.shared0 = l
+            else:
+                break
+        self.prune = getenv("GEMMA4_PRUNE") != "0"
+        self.rows_r = getenv("GEMMA4_GEMV") != "g4k"
+        self.graph = 0
+        self.graphs = False
+        self.lib = OwnedDLHandle()
+        if getenv("GEMMA4_GRAPH") != "0":
+            var spec = getenv("MODULAR_DRIVER_PLUGINS")
+            var at = spec.find("@")
+            if at >= 0:
+                self.lib = OwnedDLHandle(String(spec[byte=at + 1:]))
+                self.graphs = self.lib.check_symbol("M_driver_vulkan_graph_begin")
+        if self.graphs:  # loaded now (the driver compiles each, ~50 ms) rather than in the first decode step
+            _ = ctx.compile_function[g4k.qk_norm_rope_d]()
+            if self.H // self.KVH == 8:
+                _ = ctx.compile_function[g4k.attn_scores_d[8]]()
+            else:
+                _ = ctx.compile_function[g4k.attn_scores_d[4]]()
+            _ = ctx.compile_function[g4k.attn_values_d]()
         var D = self.D
         for l in range(self.L):
             if self.plan[l].src == l:  # zeroed: prefill's P V reads V rows past the prompt (times probability 0)
@@ -165,6 +202,9 @@ struct Gemma4(Movable):
         self.plein = ctx.enqueue_create_buffer[DType.float32]((self.CAP + PMAX) * self.L * PL)
         self.x = ctx.enqueue_create_buffer[DType.float32](D)
         self.xn = ctx.enqueue_create_buffer[DType.float32](D)
+        self.xin1 = ctx.enqueue_create_buffer[DType.float32](D)
+        self.raw1 = ctx.enqueue_create_buffer[DType.float32](self.L * PL)
+        self.dpos = ctx.enqueue_create_buffer[DType.int32](4)
         self.qkv = ctx.enqueue_create_buffer[DType.float32]((self.H + 2 * self.KVH) * maxhd)
         self.att = ctx.enqueue_create_buffer[DType.float32](self.H * maxhd)
         self.tmp = ctx.enqueue_create_buffer[DType.float32](D)
@@ -259,6 +299,16 @@ struct Gemma4(Movable):
         var W = self.L * PL
         var xs = List[Float32](length=n * D, fill=0)
         var ps = List[Float32](length=n * W, fill=0)
+        self.rows(ids, xs, ps)
+        self.ctx.enqueue_copy(self.xin.create_sub_buffer[DType.float32](p0 * D, n * D), xs.unsafe_ptr())
+        self.ctx.enqueue_copy(self.plein.create_sub_buffer[DType.float32](p0 * W, n * W), ps.unsafe_ptr())
+        self.ctx.synchronize()
+
+    def rows(self, ids: List[Int], mut xs: List[Float32], mut ps: List[Float32]) raises:
+        """Upload's host part: the tokens' scaled embedding rows into xs, their per-layer embedding rows into ps."""
+        var n = len(ids)
+        var D = self.D
+        var W = self.L * PL
         var scale = Float32(sqrt(Float64(D)))
         var f = open(self.checkpoint, "r")
         for i in range(n):
@@ -277,9 +327,6 @@ struct Gemma4(Movable):
             for j in range(W):
                 ps[i * W + j] = bitcast[DType.float32](UInt32(ph[j]) << 16)
         f.close()
-        self.ctx.enqueue_copy(self.xin.create_sub_buffer[DType.float32](p0 * D, n * D), xs.unsafe_ptr())
-        self.ctx.enqueue_copy(self.plein.create_sub_buffer[DType.float32](p0 * W, n * W), ps.unsafe_ptr())
-        self.ctx.synchronize()
 
     def gemv(self, name: String, x: DeviceBuffer[DType.float32], y: DeviceBuffer[DType.float32], cols: Int,
              rows: Int) raises:
@@ -287,15 +334,33 @@ struct Gemma4(Movable):
         if name in self.int8:
             self.ctx.enqueue_function[g4k.gemv[True]](self.words[name + ".q"], self.halves[name + ".s"], x, y,
                                                       Int32(cols), grid_dim=rows, block_dim=64)
+        elif self.rows_r:
+            self.gemv_r[0](self.words[name + ".q"], self.halves[name + ".s"], x, y, cols, rows)
         else:
             self.ctx.enqueue_function[g4k.gemv[False]](self.words[name + ".q"], self.halves[name + ".s"], x, y,
                                                        Int32(cols), grid_dim=rows, block_dim=64)
+
+    def gemv_r[EPI: Int](self, wq: DeviceBuffer[DType.uint32], ws: DeviceBuffer[DType.float16],
+                         x: DeviceBuffer[DType.float32], y: DeviceBuffer[DType.float32], cols: Int, rows: Int) raises:
+        """Y = W x (EPI 1: soft-capped) for an int4 W of `rows` x `cols`, on g4k.gemv_r's lanes for that width."""
+        var log = g4k.lanes_for(cols)
+        if log == 6:
+            self.ctx.enqueue_function[g4k.gemv_r[6, EPI]](wq, ws, x, y, Int32(cols), Int32(rows), self.softcap,
+                                                          grid_dim=rows, block_dim=64)
+        elif log == 5:
+            self.ctx.enqueue_function[g4k.gemv_r[5, EPI]](wq, ws, x, y, Int32(cols), Int32(rows), self.softcap,
+                                                          grid_dim=groups(rows, 2), block_dim=64)
+        else:
+            self.ctx.enqueue_function[g4k.gemv_r[3, EPI]](wq, ws, x, y, Int32(cols), Int32(rows), self.softcap,
+                                                          grid_dim=groups(rows, 8), block_dim=64)
 
     def head(self, x: DeviceBuffer[DType.float32]) raises:
         """The soft-capped logits of x (a final-normed row), and their argmax into tok[0]."""
         if "head" in self.int8:
             self.ctx.enqueue_function[g4k.head[True]](self.words["head.q"], self.halves["head.s"], x, self.logits,
                                                       Int32(self.D), self.softcap, grid_dim=self.V, block_dim=64)
+        elif self.rows_r:
+            self.gemv_r[1](self.words["head.q"], self.halves["head.s"], x, self.logits, self.D, self.V)
         else:
             self.ctx.enqueue_function[g4k.head[False]](self.words["head.q"], self.halves["head.s"], x, self.logits,
                                                        Int32(self.D), self.softcap, grid_dim=self.V, block_dim=64)
@@ -304,32 +369,97 @@ struct Gemma4(Movable):
 
     def step(self, pos: Int) raises:
         """The token at `pos` (its rows uploaded) through the model: logits, and their argmax into tok[0]."""
+        var D = self.D
+        var W = self.L * PL
+        self.step_core(self.xin.create_sub_buffer[DType.float32](pos * D, D),
+                       self.plein.create_sub_buffer[DType.float32](pos * W, W), pos, False)
+
+    def decode(mut self, pos: Int, token: Int) raises:
+        """Step() for `token` at `pos` as a recorded graph: its rows into xin1 / raw1 and pos into dpos, then the
+        graph (recorded, and run, by the first call)."""
+        var D = self.D
+        var W = self.L * PL
+        if pos >= self.CAP:
+            raise Error("positions beyond " + String(self.CAP))
+        var xs = List[Float32](length=D, fill=0)
+        var ps = List[Float32](length=W, fill=0)
+        self.rows([token], xs, ps)
+        var hp: List[Int32] = [Int32(pos), 0, 0, 0]
+        self.ctx.enqueue_copy(self.xin1, xs.unsafe_ptr())
+        self.ctx.enqueue_copy(self.raw1, ps.unsafe_ptr())
+        self.ctx.enqueue_copy(self.dpos, hp.unsafe_ptr())
+        self.ctx.synchronize()
+        if self.graph > 0:
+            if self.lib.call["M_driver_vulkan_graph_launch", Int32](Int32(self.graph), Int32(1)) != 0:
+                raise Error("M_driver_vulkan_graph_launch failed")
+            return
+        if self.graph == 0:  # the first step runs as usual: it loads the _d kernels (a graph cannot)
+            self.step_core(self.xin1, self.raw1, pos, True)
+            self.graph = -1
+            return
+        if self.lib.call["M_driver_vulkan_graph_begin", Int32]() != 0:
+            raise Error("M_driver_vulkan_graph_begin failed")
+        self.step_core(self.xin1, self.raw1, pos, True)
+        var g = self.lib.call["M_driver_vulkan_graph_end", Int32]()
+        if g <= 0:
+            raise Error("M_driver_vulkan_graph_end failed")
+        self.graph = Int(g)
+
+    def step_core(self, xin: DeviceBuffer[DType.float32], raw: DeviceBuffer[DType.float32], pos: Int,
+                  dev: Bool) raises:
+        """Step()'s launches on the token rows xin and raw; dev: the position from dpos (a recordable step)."""
         var ctx = self.ctx
         var D = self.D
-        var H = self.H
-        var KVH = self.KVH
-        var W = self.L * PL
-        var p = Int32(pos)
-        var xin = self.xin.create_sub_buffer[DType.float32](pos * D, D)
-        var raw = self.plein.create_sub_buffer[DType.float32](pos * W, W)
-        self.gemv("ple_proj", xin, self.proj, D, W)
+        self.gemv("ple_proj", xin, self.proj, D, self.L * PL)
         ctx.enqueue_function[g4k.ple_prep](self.proj, raw, self.floats["ple_norm"], self.ple,
                                            Float32(1.0 / sqrt(Float64(D))), grid_dim=self.L, block_dim=64)
         ctx.enqueue_function[g4k.start](xin, self.x, self.floats["l0.in_norm"], self.xn, Int32(D), grid_dim=1,
                                         block_dim=64)
         for l in range(self.L):
-            var n = "l" + String(l) + "."
-            var hd = self.plan[l].hd
-            var f = self.plan[l].f
-            var src = self.plan[l].src
-            var own = src == l
-            var heads = (H + 2 * KVH) if own else H
-            var qn = self.floats[n + "q_norm"]
-            var kn = self.floats[n + "k_norm"] if own else qn
-            self.gemv(n + "qkv", self.xn, self.qkv, D, heads * hd)
-            var table = self.rope_s if self.plan[l].sliding else self.rope_f
-            var kc = self.kc[src]
-            var vc = self.vc[src]
+            self.layer(l, pos, self.x, self.xn, self.ple, dev)
+        self.head(self.xn)
+
+    def layer(self, l: Int, pos: Int, x: DeviceBuffer[DType.float32], xn: DeviceBuffer[DType.float32],
+              ple: DeviceBuffer[DType.float32], dev: Bool = False) raises:
+        """Layer l for the token at `pos` (one row): x the residual stream, xn its input norm on entry and the
+        next layer's on exit (the final norm after the last layer), ple the token's per-layer inputs. dev: the
+        position from dpos, and attention grids for the longest span (a recordable step)."""
+        var ctx = self.ctx
+        var D = self.D
+        var H = self.H
+        var KVH = self.KVH
+        var p = Int32(pos)
+        var n = "l" + String(l) + "."
+        var hd = self.plan[l].hd
+        var f = self.plan[l].f
+        var src = self.plan[l].src
+        var own = src == l
+        var heads = (H + 2 * KVH) if own else H
+        var qn = self.floats[n + "q_norm"]
+        var kn = self.floats[n + "k_norm"] if own else qn
+        self.gemv(n + "qkv", xn, self.qkv, D, heads * hd)
+        var table = self.rope_s if self.plan[l].sliding else self.rope_f
+        var kc = self.kc[src]
+        var vc = self.vc[src]
+        if dev:
+            var win = self.WIN if self.plan[l].sliding else 0
+            var most = KVH * (self.WIN if self.plan[l].sliding else self.CAP)
+            ctx.enqueue_function[g4k.qk_norm_rope_d](self.qkv, qn, kn, table, kc, vc, self.dpos, Int32(H), Int32(KVH),
+                                                     Int32(hd), grid_dim=heads, block_dim=64)
+            if H // KVH == 8:
+                ctx.enqueue_function[g4k.attn_scores_d[8]](self.qkv, kc, self.scores, self.dpos, Int32(win),
+                                                           Int32(KVH), Int32(hd), Int32(self.CAP),
+                                                           grid_dim=groups(most, 64), block_dim=64)
+            elif H // KVH == 4:
+                ctx.enqueue_function[g4k.attn_scores_d[4]](self.qkv, kc, self.scores, self.dpos, Int32(win),
+                                                           Int32(KVH), Int32(hd), Int32(self.CAP),
+                                                           grid_dim=groups(most, 64), block_dim=64)
+            else:
+                raise Error("query heads per KV head: 4 or 8")
+            ctx.enqueue_function[g4k.attn_values_d](self.scores, vc, self.att, self.dpos, Int32(win), Int32(H // KVH),
+                                                    Int32(KVH), Int32(hd), Int32(self.CAP), grid_dim=H * hd // 64,
+                                                    block_dim=64)
+        else:
             ctx.enqueue_function[g4k.qk_norm_rope](self.qkv, qn, kn, table, kc, vc, p, Int32(H), Int32(KVH), Int32(hd),
                                                    grid_dim=heads, block_dim=64)
             var first = max(0, pos - self.WIN + 1) if self.plan[l].sliding else 0
@@ -347,34 +477,46 @@ struct Gemma4(Movable):
             ctx.enqueue_function[g4k.attn_values](self.scores, vc, self.att, p, Int32(first), Int32(H // KVH),
                                                   Int32(KVH), Int32(hd), Int32(self.CAP), grid_dim=H * hd // 64,
                                                   block_dim=64)
-            self.gemv(n + "o", self.att, self.tmp, H * hd, D)
-            var sc = self.floats[n + "scalar"]
-            ctx.enqueue_function[g4k.norm_add](self.x, self.tmp, self.floats[n + "post_attn_norm"], sc,
-                                               self.floats[n + "pre_ff_norm"], self.xn, Int32(D), Int32(2),
-                                               grid_dim=1, block_dim=64)
-            if n + "gu" in self.int8:
-                ctx.enqueue_function[g4k.gate_up_gelu[True]](self.words[n + "gu.q"], self.halves[n + "gu.s"], self.xn,
-                                                             self.act, Int32(D), Int32(f), grid_dim=f, block_dim=64)
-            else:
-                ctx.enqueue_function[g4k.gate_up_gelu[False]](self.words[n + "gu.q"], self.halves[n + "gu.s"],
-                                                              self.xn, self.act, Int32(D), Int32(f), grid_dim=f,
-                                                              block_dim=64)
-            self.gemv(n + "down", self.act, self.tmp, f, D)
-            ctx.enqueue_function[g4k.norm_add](self.x, self.tmp, self.floats[n + "post_ff_norm"], sc, sc, self.xn,
-                                               Int32(D), Int32(0), grid_dim=1, block_dim=64)
-            if n + "pg" in self.int8:
-                ctx.enqueue_function[g4k.ple_gate[True]](self.words[n + "pg.q"], self.halves[n + "pg.s"], self.x,
-                                                         self.ple, Int32(l * PL), self.pga, Int32(D), grid_dim=PL,
-                                                         block_dim=64)
-            else:
-                ctx.enqueue_function[g4k.ple_gate[False]](self.words[n + "pg.q"], self.halves[n + "pg.s"], self.x,
-                                                          self.ple, Int32(l * PL), self.pga, Int32(D), grid_dim=PL,
+        self.gemv(n + "o", self.att, self.tmp, H * hd, D)
+        var sc = self.floats[n + "scalar"]
+        ctx.enqueue_function[g4k.norm_add](x, self.tmp, self.floats[n + "post_attn_norm"], sc,
+                                           self.floats[n + "pre_ff_norm"], xn, Int32(D), Int32(2),
+                                           grid_dim=1, block_dim=64)
+        if n + "gu" in self.int8:
+            ctx.enqueue_function[g4k.gate_up_gelu[True]](self.words[n + "gu.q"], self.halves[n + "gu.s"], xn,
+                                                         self.act, Int32(D), Int32(f), grid_dim=f, block_dim=64)
+        elif self.rows_r and g4k.lanes_for(D) == 5:
+            ctx.enqueue_function[g4k.gate_up_r[5]](self.words[n + "gu.q"], self.halves[n + "gu.s"], xn, self.act,
+                                                   Int32(D), Int32(f), grid_dim=f // 2, block_dim=64)
+        elif self.rows_r and g4k.lanes_for(D) == 6:
+            ctx.enqueue_function[g4k.gate_up_r[6]](self.words[n + "gu.q"], self.halves[n + "gu.s"], xn, self.act,
+                                                   Int32(D), Int32(f), grid_dim=f, block_dim=64)
+        else:
+            ctx.enqueue_function[g4k.gate_up_gelu[False]](self.words[n + "gu.q"], self.halves[n + "gu.s"],
+                                                          xn, self.act, Int32(D), Int32(f), grid_dim=f,
                                                           block_dim=64)
-            self.gemv(n + "pp", self.pga, self.tmp, PL, D)
-            var wn = self.floats["l" + String(l + 1) + ".in_norm"] if l + 1 < self.L else self.floats["final_norm"]
-            ctx.enqueue_function[g4k.norm_add](self.x, self.tmp, self.floats[n + "ple_norm"], sc, wn, self.xn,
-                                               Int32(D), Int32(3), grid_dim=1, block_dim=64)
-        self.head(self.xn)
+        self.gemv(n + "down", self.act, self.tmp, f, D)
+        ctx.enqueue_function[g4k.norm_add](x, self.tmp, self.floats[n + "post_ff_norm"], sc, sc, xn,
+                                           Int32(D), Int32(0), grid_dim=1, block_dim=64)
+        if n + "pg" in self.int8:
+            ctx.enqueue_function[g4k.ple_gate[True]](self.words[n + "pg.q"], self.halves[n + "pg.s"], x,
+                                                     ple, Int32(l * PL), self.pga, Int32(D), grid_dim=PL,
+                                                     block_dim=64)
+        elif self.rows_r and g4k.lanes_for(D) == 5:
+            ctx.enqueue_function[g4k.ple_gate_r[5]](self.words[n + "pg.q"], self.halves[n + "pg.s"], x, ple,
+                                                    Int32(l * PL), self.pga, Int32(D), grid_dim=PL // 2,
+                                                    block_dim=64)
+        elif self.rows_r and g4k.lanes_for(D) == 6:
+            ctx.enqueue_function[g4k.ple_gate_r[6]](self.words[n + "pg.q"], self.halves[n + "pg.s"], x, ple,
+                                                    Int32(l * PL), self.pga, Int32(D), grid_dim=PL, block_dim=64)
+        else:
+            ctx.enqueue_function[g4k.ple_gate[False]](self.words[n + "pg.q"], self.halves[n + "pg.s"], x,
+                                                      ple, Int32(l * PL), self.pga, Int32(D), grid_dim=PL,
+                                                      block_dim=64)
+        self.gemv(n + "pp", self.pga, self.tmp, PL, D)
+        var wn = self.floats["l" + String(l + 1) + ".in_norm"] if l + 1 < self.L else self.floats["final_norm"]
+        ctx.enqueue_function[g4k.norm_add](x, self.tmp, self.floats[n + "ple_norm"], sc, wn, xn,
+                                           Int32(D), Int32(3), grid_dim=1, block_dim=64)
 
     def gemm(self, name: String, x: DeviceBuffer[DType.float32], y: DeviceBuffer[DType.float32], n: Int, k: Int,
              rows: Int) raises:
@@ -416,11 +558,15 @@ struct Gemma4(Movable):
     def prefill(self, p0: Int, count: Int) raises:
         """Positions p0 .. p0 + count - 1 (rows uploaded) in batches of up to PMAX rows: each projection one matrix
         product on the matrix units, attention a workgroup per head and row over the KV cache (which the batch fills
-        first). The last row's logits and argmax as step() leaves them."""
+        first). The last row's logits and argmax as step() leaves them.
+
+        Layers shared0.. compute no K or V, so a row's output there feeds only that row's logits: with self.prune
+        (llama.cpp's gemma4 graph prunes the same way) batches before the last stop at shared0, and the last runs
+        those layers for its last row alone, as step() does."""
         var c0 = 0
         while c0 < count:
             var c = min(PMAX, count - c0)
-            self.prefill_batch(p0 + c0, c)
+            self.prefill_batch(p0 + c0, c, c0 + c == count)
             c0 += c
 
     def attention_h(self, l: Int, p0: Int, count: Int, R: Int, hd: Int, stride: Int, own: Bool, win: Int32) raises:
@@ -468,7 +614,7 @@ struct Gemma4(Movable):
                                                       Int32(H), Int32(kcap), grid_dim=Dim(R // 64, H * 8),
                                                       block_dim=64)
 
-    def prefill_batch(self, p0: Int, count: Int) raises:
+    def prefill_batch(self, p0: Int, count: Int, final: Bool) raises:
         var ctx = self.ctx
         var D = self.D
         var H = self.H
@@ -485,6 +631,17 @@ struct Gemma4(Movable):
         ctx.enqueue_function[g4k.p_start](xin, self.px, self.floats["l0.in_norm"], self.pxn, Int32(D),
                                           grid_dim=count, block_dim=64)
         for l in range(self.L):
+            if self.prune and l == self.shared0:
+                if not final:
+                    return  # the later layers' rows feed no K/V and no logits
+                var last = count - 1
+                var x1 = self.px.create_sub_buffer[DType.float32](last * D, D)
+                var xn1 = self.pxn.create_sub_buffer[DType.float32](last * D, D)
+                var ple1 = self.pple.create_sub_buffer[DType.float32](last * W, W)
+                for k in range(l, self.L):
+                    self.layer(k, p0 + last, x1, xn1, ple1)
+                self.head(xn1)
+                return
             var n = "l" + String(l) + "."
             var hd = self.plan[l].hd
             var f = self.plan[l].f

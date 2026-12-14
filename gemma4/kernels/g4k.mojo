@@ -15,7 +15,7 @@ from std.memory import stack_allocation
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.compute.arch.mma_spirv import CoopMatrix, MATRIX_A, MATRIX_B, ACCUMULATOR
 from max.gpu.memory import AddressSpace
-from max.gpu.primitives.warp import sum as warp_sum
+from max.gpu.primitives.warp import shuffle_xor, sum as warp_sum
 
 comptime F32 = UnsafePointer[Float32, MutAnyOrigin]
 comptime F16 = UnsafePointer[Float16, MutAnyOrigin]
@@ -102,6 +102,86 @@ def ple_gate[Q8: Bool](wq: U32, ws: F16, x: F32, ple: F32, off: Int32, a: F32, c
         a[r] = gelu_tanh(s) * ple[Int(off) + r]
 
 
+# The int4 matrix-vector products with 2^LOG lanes a row (64 / 2^LOG rows a workgroup) and a 16-byte block of 32
+# weights a lane a step (gemma4/bench_gemv.mojo measured them against gemv, head, gate_up_gelu and ple_gate above on
+# E2B's shapes): a 64-lane workgroup a row reads E2B's 1536-weight rows (768 bytes) in three loads a lane, so the
+# 262144-row head ran at 46 GB/s; with 16-32 lanes a row it reads 67 GB/s, the 840's plain-read ceiling being 69.
+# lanes_for(cols) picks 2^LOG.
+
+
+def lanes_for(cols: Int) -> Int:
+    """The LOG for a row of `cols` int4 weights: 64 lanes from 2048 weights, 32 from 1024, else 8."""
+    return 6 if cols >= 2048 else (5 if cols >= 1024 else 3)
+
+
+@always_inline
+def dot16[L: Int](wq: U32, ws: F16, row: Int, cols: Int, x: F32, u: Int) -> Float32:
+    """Lane u's (of L) share of W[row] . x, W int4 with an fp16 scale per 64: 16-byte blocks (32 weights, half a
+    scale group) u, u + L, ... Every lane runs the same number of iterations (guards inside)."""
+    var blocks = cols // 32
+    var wr = wq + row * (cols // 8)
+    var sr = ws + row * (cols // G)
+    var acc = Float32(0)
+    for i in range((blocks + L - 1) // L):
+        var b = i * L + u
+        if b < blocks:
+            var w4 = wr.load[width=4](b * 4)
+            var part = Float32(0)
+            comptime for k in range(4):
+                var xv = x.load[width=8](b * 32 + k * 8)
+                comptime for e in range(8):
+                    var q = Int32((w4[k] >> UInt32(4 * e)) & 15) ^ 8
+                    part += Float32(q - 8) * xv[e]
+            acc += part * sr[b // 2].cast[DType.float32]()
+    return acc
+
+
+@always_inline
+def group_sum[LOG: Int](v: Float32) -> Float32:
+    """The sum over each aligned group of 2^LOG lanes."""
+    var s = v
+    comptime for st in range(LOG):
+        s += shuffle_xor(s, UInt32((1 << LOG) >> (st + 1)))
+    return s
+
+
+def gemv_r[LOG: Int, EPI: Int](wq: U32, ws: F16, x: F32, y: F32, cols: Int32, rows: Int32, cap: Float32):
+    """Y[r] = W[r] . x, int4 W, 2^LOG lanes a row; EPI 1: Gemma's soft-cap of it (the head)."""
+    comptime L = 1 << LOG
+    var t = Int(thread_idx.x)
+    var r = Int(block_idx.x) * (64 // L) + t // L
+    var u = t % L
+    var s = group_sum[LOG](dot16[L](wq, ws, min(r, Int(rows) - 1), Int(cols), x, u))
+    if u == 0 and r < Int(rows):
+        comptime if EPI == 1:
+            y[r] = softcap(s, cap)
+        else:
+            y[r] = s
+
+
+def gate_up_r[LOG: Int](wq: U32, ws: F16, x: F32, a: F32, cols: Int32, f: Int32):
+    """The gate_up_gelu above for int4, 2^LOG lanes a row: 64 / 2^LOG values of j a workgroup (f a multiple)."""
+    comptime L = 1 << LOG
+    var t = Int(thread_idx.x)
+    var j = Int(block_idx.x) * (64 // L) + t // L
+    var u = t % L
+    var g = group_sum[LOG](dot16[L](wq, ws, j, Int(cols), x, u))
+    var up = group_sum[LOG](dot16[L](wq, ws, Int(f) + j, Int(cols), x, u))
+    if u == 0:
+        a[j] = gelu_tanh(g) * up
+
+
+def ple_gate_r[LOG: Int](wq: U32, ws: F16, x: F32, ple: F32, off: Int32, a: F32, cols: Int32):
+    """The ple_gate above for int4, 2^LOG lanes a row (its 256 rows a multiple of 64 / 2^LOG)."""
+    comptime L = 1 << LOG
+    var t = Int(thread_idx.x)
+    var r = Int(block_idx.x) * (64 // L) + t // L
+    var u = t % L
+    var s = group_sum[LOG](dot16[L](wq, ws, r, Int(cols), x, u))
+    if u == 0:
+        a[r] = gelu_tanh(s) * ple[Int(off) + r]
+
+
 def ple_prep(proj: F32, raw: F32, w: F32, ple: F32, dscale: Float32):
     """The per-layer inputs of a token: for layer l (workgroup l), v = proj[l] * D^-0.5 (per_layer_model_projection's
     output, scaled), then (rmsnorm(v) * w + raw[l] * 16) / sqrt(2), raw being the token's per-layer embedding row."""
@@ -168,9 +248,20 @@ def qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, pos: 
     (RMS norm with wk, RoPE, into K cache row `pos`), value heads (RMS norm without a scale, into the V cache). A cache
     row is kvh * hd floats. Lane d holds elements d + 64 k of the head's first half and their partners hd / 2 later;
     the table row of `pos` holds cos | sin of the first half."""
+    _qk_norm_rope(qkv, wq, wk, table, kc, vc, Int(pos), heads, kvh, hd)
+
+
+def qk_norm_rope_d(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, pos: I32, heads: Int32, kvh: Int32,
+                   hd: Int32):
+    """qk_norm_rope at the position in pos[0] (device memory: a recorded decode step's position)."""
+    _qk_norm_rope(qkv, wq, wk, table, kc, vc, Int(pos[0]), heads, kvh, hd)
+
+
+@always_inline
+def _qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, p: Int, heads: Int32, kvh: Int32,
+                  hd: Int32):
     var h = Int(block_idx.x)
     var d = Int(thread_idx.x)
-    var p = Int(pos)
     var n = Int(hd)
     var half = n // 2
     var nh = Int(heads)
@@ -204,12 +295,24 @@ def attn_scores[NQ: Int](q: F32, kc: F32, y: F32, pos: Int32, first: Int32, kvh:
     """q . k (scale 1) for cached positions first .. pos: a thread per KV head g and position t computes the NQ query
     heads g NQ .. g NQ + NQ - 1 that share it, so each cached K row is read once. Head h's scores at
     y[h capacity + t]."""
+    _attn_scores[NQ](q, kc, y, Int(pos), Int(first), kvh, hd, capacity)
+
+
+def attn_scores_d[NQ: Int](q: F32, kc: F32, y: F32, pos: I32, window: Int32, kvh: Int32, hd: Int32, capacity: Int32):
+    """attn_scores at the position in pos[0], over its window (window 0: every position): the grid covers the longest
+    span (kvh * window or kvh * capacity threads), and threads past this step's span do nothing."""
+    var p = Int(pos[0])
+    _attn_scores[NQ](q, kc, y, p, max(0, p - Int(window) + 1) if window > 0 else 0, kvh, hd, capacity)
+
+
+@always_inline
+def _attn_scores[NQ: Int](q: F32, kc: F32, y: F32, pos: Int, first: Int, kvh: Int32, hd: Int32, capacity: Int32):
     var i = global_idx.x
-    var length = Int(pos) - Int(first) + 1
+    var length = pos - first + 1
     var n = Int(hd)
     if i < Int(kvh) * length:
         var g = i // length
-        var t = Int(first) + i % length
+        var t = first + i % length
         var k = kc + (t * Int(kvh) * n + g * n)
         var qg = q + g * NQ * n
         var acc = SIMD[DType.float32, NQ](0)
@@ -225,14 +328,27 @@ def attn_values(scores: F32, vc: F32, y: F32, pos: Int32, first: Int32, nq: Int3
                 capacity: Int32):
     """softmax(scores[first .. pos]) V for 64 of a query head's dimensions a workgroup (hd / 64 a head; query head h
     reads KV head h / nq)."""
+    _attn_values(scores, vc, y, Int(pos), Int(first), nq, kvh, hd, capacity)
+
+
+def attn_values_d(scores: F32, vc: F32, y: F32, pos: I32, window: Int32, nq: Int32, kvh: Int32, hd: Int32,
+                  capacity: Int32):
+    """attn_values at the position in pos[0], over its window (window 0: every position)."""
+    var p = Int(pos[0])
+    _attn_values(scores, vc, y, p, max(0, p - Int(window) + 1) if window > 0 else 0, nq, kvh, hd, capacity)
+
+
+@always_inline
+def _attn_values(scores: F32, vc: F32, y: F32, pos: Int, first: Int, nq: Int32, kvh: Int32, hd: Int32,
+                 capacity: Int32):
     var sp = stack_allocation[64, Float32, address_space=AddressSpace.SHARED]()
     var lane = Int(thread_idx.x)
     var n = Int(hd)
     var chunks = n // 64
     var h = Int(block_idx.x) // chunks
     var d = (Int(block_idx.x) % chunks) * 64 + lane
-    var f = Int(first)
-    var cnt = Int(pos) - f + 1
+    var f = first
+    var cnt = pos - f + 1
     var s = scores + (h * Int(capacity) + f)
     var highest: Float32 = -3.402823e38
     for t0 in range(0, cnt, 64):
