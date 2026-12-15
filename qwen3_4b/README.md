@@ -48,21 +48,35 @@ is the program's mean over the 47 steps after the first token. llama.cpp was not
 | Qwen3-4B, 4,096 tokens, QDC QRD | Prompt | Decode |
 |---|---|---|
 | Mojo before | 38.6 s (106 tokens/s) | 59.6 ms (16.8 tokens/s) |
-| **Mojo** (`QWEN3_GEMM=q QWEN3_CTX=4224`) | **18.3 s (223 tokens/s)** | **50.4 ms (19.9 tokens/s)** |
+| Mojo, lg's first prompt attention (`QWEN3_PATTN=lg`) | 18.3 s (223 tokens/s) | 50.2-50.4 ms |
+| **Mojo** (`QWEN3_GEMM=q QWEN3_CTX=4224`) | **11.42 s (359 tokens/s; 11.42-11.42)** | **50.2 ms (19.9 tokens/s)** |
 
 The token pick on the GPU and the chunked decode attention were already in place, and the 2,560-wide rows already use
-all 64 lanes of a workgroup. Two changes:
+all 64 lanes of a workgroup. Three changes:
 - **An fp16 copy of the K/V cache.** `q4bk.qk_norm_rope_h` and `p_qk_norm_rope` write both, and decode's
   `attn_part16` reads half the bytes. At 4K, 288 KB a position is 1.18 GB a token in fp32, 0.59 GB in fp16: decode
   went from 60.0 ms to 50.4. `QWEN3_KV16=0` reads the fp32 cache.
 - **The prompt's attention on `../llama/kernels/lg.mojo`'s kernels** (`p_scores_packed`, `p_softmax`, `p_values`:
   one 64 × 64 score tile a workgroup, scores [head][row][key]). `q4bk.p_qk_norm_rope_pack` writes q as their A
   tiles. 38.6 → 18.3 s. `QWEN3_PATTN=g4k` runs gemma4's kernels.
+- **The same three steps with every operand in the 840's fast layout** (`lg.p_scores_t`, `p_softmax_t`,
+  `p_values_pk`). The 840's cooperative products run fastest with A as contiguous 64 × 8 tiles and B with its rows
+  contiguous. `p_scores_packed` read K column-major from the position-major cache, and `p_values` read P with rows
+  17 KB apart. Now K comes from a transposed copy (`lg.k_transpose`, keys contiguous, written before each batch's
+  attention), the scores go key-major, and the softmax (a lane a row, every access contiguous) writes P as packed A
+  tiles. One layer at 4K, timed alone: Q K^T 108 → 34 ms, softmax 66 → 55, P V 107 → 30-38, the three 274 → 119.
+  The prompt: 18.3 → 11.42 s. The transposed copy is another 642 MB at 4,224 positions.
 
-Checks: the logits are bit-identical with either prompt attention. With the fp16 cache, the same 48 tokens, KL ≤
-3.4e-6 against the fp32 cache. The answer starts "<think> Okay, let's see. The user wants a summary of the provided
-text in three sentences." Attention is still 11.6 s of the prompt's 21.2 (profiled): 36 layers × 32 heads, with the
-fp32 score matrix written to memory and read back. A flash-attention kernel that keeps the scores on chip is next.
+Checks: the logits are bit-identical between gemma4's kernels and lg's first ones. The new layouts give the same 48
+tokens, with KL 5.6e-8 on the prompt's last row (decode's rows: median 1.1e-5, through the fp16 cache's rounding).
+With the fp16 cache, the same 48 tokens, KL ≤ 3.4e-6 against the fp32 cache. The answer starts "<think> Okay, let's
+see. The user wants a summary of the provided text in three sentences."
+
+A flash-attention kernel (scores kept on chip, `vla/kernels/vattn.mojo`'s online softmax) was the first try. It is
+slower here, 476 ms a layer against the three kernels' 274. The 840's driver keeps one cooperative accumulator alive
+at a time: it runs out of registers for an O accumulator held across the score products, even at 64 × 16 with 64 × 16.
+So O has to pass through shared memory every key block, and that costs more than the score matrix's trip through
+memory.
 
 ## Against Pipette (Liquid AI's on-device benchmark)
 

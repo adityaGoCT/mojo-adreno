@@ -90,6 +90,10 @@ struct Qwen35(Movable):
     var pscores: DeviceBuffer[DType.float32]  # prefill: [PMAX rows, 16 heads, CAP + PAD] (g4k; lg: [heads, rows, ...])
     var qp: DeviceBuffer[DType.float32]  # prefill: q as lg.p_scores_packed's A tiles
     var packed: Bool  # prefill attention with lg's packed kernels (QWEN35_PATTN=g4k: gemma4's)
+    var tr: Bool  # ... in the 840's fast layouts: lg.p_scores_t, p_softmax_t, p_values_pk (QWEN35_PATTN=lg: lg's first)
+    var kt: List[DeviceBuffer[DType.float32]]  # K transposed, [4 kv heads x 256][CAP + PAD], for lg.p_scores_t
+    var kt_upto: Int  # positions kt holds (lg.k_transpose copies the rest from kc before a prefill batch's attention)
+    var pk: DeviceBuffer[DType.float32]  # prefill: P as packed A tiles, [16 heads][rows / 64][CAP + PAD][64]
     var logits: DeviceBuffer[DType.float32]
     var dump: String  # prefill: append each layer's residual stream rows (fp32) to this file (stage checks)
     var prof: Bool  # wait after each launch and add its time to times[kind] (QWEN35_PROFILE)
@@ -143,6 +147,7 @@ struct Qwen35(Movable):
         self.kh = List[DeviceBuffer[DType.float16]]()
         self.vh = List[DeviceBuffer[DType.float16]]()
         self.kv16 = True
+        self.kt = List[DeviceBuffer[DType.float32]]()
         self.conv = List[DeviceBuffer[DType.float32]]()
         self.S = List[DeviceBuffer[DType.float32]]()
         self.slot = List[Int]()
@@ -158,6 +163,7 @@ struct Qwen35(Movable):
                 self.vc.append(ctx.enqueue_create_buffer[DType.float32]((self.CAP + PAD) * row))
                 self.kh.append(ctx.enqueue_create_buffer[DType.float16]((self.CAP + PAD) * row))
                 self.vh.append(ctx.enqueue_create_buffer[DType.float16]((self.CAP + PAD) * row))
+                self.kt.append(ctx.enqueue_create_buffer[DType.float32]((self.CAP + PAD) * row))
         self.rope = ctx.enqueue_create_buffer[DType.float32](rope_rows * q35k.ROT)
         self.ids = ctx.enqueue_create_buffer[DType.int32](self.CAP + PMAX)
         self.x = ctx.enqueue_create_buffer[DType.float32](PMAX * D)
@@ -176,6 +182,9 @@ struct Qwen35(Movable):
         self.pscores = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * (self.CAP + PAD))
         self.qp = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * HD)
         self.packed = True
+        self.tr = True
+        self.kt_upto = 0
+        self.pk = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * (self.CAP + PAD))
         self.logits = ctx.enqueue_create_buffer[DType.float32](self.V)
         self.dump = ""
         self.prof = False
@@ -194,7 +203,7 @@ struct Qwen35(Movable):
     def linear(self, l: Int) -> Bool:
         return self.types.as_bytes()[l] == UInt8(ord("L"))
 
-    def reset(self) raises:
+    def reset(mut self) raises:
         """A new sequence: zero the caches and states (prefill's P V reads rows past the prompt), ids and the padding
         rows the matrix products read."""
         for i in range(len(self.kc)):
@@ -202,6 +211,8 @@ struct Qwen35(Movable):
             self.vc[i].enqueue_fill(0)
             self.kh[i].enqueue_fill(0)
             self.vh[i].enqueue_fill(0)
+            self.kt[i].enqueue_fill(0)
+        self.kt_upto = 0
         for i in range(len(self.S)):
             self.S[i].enqueue_fill(0)
             self.conv[i].enqueue_fill(0)
@@ -469,6 +480,23 @@ struct Qwen35(Movable):
         if rows == 0:
             ctx.enqueue_function[q35k.attn_combine](self.pv, self.pm, self.mix, self.att, Int32(p0), grid_dim=H,
                                                     block_dim=64)
+        elif self.packed and self.tr:  # K transposed (keys contiguous), scores key-major, P as packed A tiles
+            var kcap = self.CAP + PAD
+            var nq = Int32(H // KVH)
+            var k0 = min(self.kt_upto, p0)  # with what decode wrote since the last batch
+            var w = KVH * HD
+            ctx.enqueue_function[lg.k_transpose](self.kc[i], self.kt[i], Int32(k0), Int32(p0 + count), Int32(w),
+                                                 Int32(kcap), grid_dim=groups((p0 + count - k0) * w, 64), block_dim=64)
+            ctx.enqueue_function[lg.p_scores_t[HD]](self.qp, self.kt[i], self.pscores, nq, Int32(KVH), Int32(rows),
+                                                    Int32(kcap), Int32(p0),
+                                                    grid_dim=Dim(rows // 64, H, (p0 + rows) // 64), block_dim=64)
+            ctx.enqueue_function[lg.p_softmax_t](self.pscores, self.pk, Int32(count), Int32(rows), Int32(kcap),
+                                                 Int32(p0), grid_dim=Dim(rows // 64, H), block_dim=64)
+            ctx.enqueue_function[lg.p_values_pk[HD]](self.pk, self.vc[i], self.att, nq, Int32(KVH), Int32(H),
+                                                     Int32(rows), Int32(kcap), Int32(p0),
+                                                     grid_dim=Dim(rows // 64, H * (HD // 64)), block_dim=64)
+            ctx.enqueue_function[q35k.gate_mul](self.att, self.mix, Int32(count), Int32(self.QKVG),
+                                                grid_dim=groups(count * H * HD, 64), block_dim=64)
         elif self.packed:  # lg's: a 64 x 64 score tile a workgroup, scores [head][row][key], q as packed A tiles
             var kcap = self.CAP + PAD
             var nq = Int32(H // KVH)
@@ -569,6 +597,7 @@ struct Qwen35(Movable):
         while c0 < count:
             var c = min(PMAX, count - c0)
             self.prefill_batch(p0 + c0, c, c0 + c == count)
+            self.kt_upto = p0 + c0 + c
             c0 += c
 
     def prefill_batch(mut self, p0: Int, count: Int, last: Bool) raises:

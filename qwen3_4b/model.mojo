@@ -69,6 +69,10 @@ struct Qwen3(Movable):
     var pscores: DeviceBuffer[DType.float32]  # prefill: [PMAX rows, 32 heads, CAP + PAD] (g4k; lg: [heads, rows, ...])
     var qp: DeviceBuffer[DType.float32]  # prefill: q as lg.p_scores_packed's A tiles
     var packed: Bool  # prefill attention with lg's packed kernels (QWEN3_PATTN=g4k: gemma4's)
+    var tr: Bool  # ... in the 840's fast layouts: lg.p_scores_t, p_softmax_t, p_values_pk (QWEN3_PATTN=lg: lg's first)
+    var kt: List[DeviceBuffer[DType.float32]]  # K transposed, [8 kv heads x 128][CAP + PAD], for lg.p_scores_t
+    var kt_upto: Int  # positions kt holds (lg.k_transpose copies the rest from kc before a prefill batch's attention)
+    var pk: DeviceBuffer[DType.float32]  # prefill: P as packed A tiles, [32 heads][rows / 64][CAP + PAD][64]
     var logits: DeviceBuffer[DType.float32]
     var dump: String  # prefill: append each layer's residual stream rows (fp32) to this file (stage checks)
     var prof: Bool  # step(): wait after each launch and add its time to times[kind] (QWEN3_PROFILE)
@@ -140,6 +144,12 @@ struct Qwen3(Movable):
         self.pscores = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * (self.CAP + PAD))
         self.qp = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * HD)
         self.packed = True
+        self.tr = True
+        self.kt = List[DeviceBuffer[DType.float32]]()
+        for _ in range(self.L):
+            self.kt.append(ctx.enqueue_create_buffer[DType.float32]((self.CAP + PAD) * row))
+        self.kt_upto = 0
+        self.pk = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * (self.CAP + PAD))
         self.logits = ctx.enqueue_create_buffer[DType.float32](self.V)
         self.dump = ""
         self.prof = False
@@ -156,7 +166,7 @@ struct Qwen3(Movable):
         self.load(dir, bin)
         self.pan = lk850.make_panels[32](self.ctx, self.words, self.halves, dir + "/manifest.txt")
 
-    def reset(self) raises:
+    def reset(mut self) raises:
         """A new sequence: zero the caches (prefill's P V reads rows past the prompt), ids and the padding rows the
         matrix products read."""
         for l in range(self.L):
@@ -164,6 +174,8 @@ struct Qwen3(Movable):
             self.vc[l].enqueue_fill(0)
             self.kh[l].enqueue_fill(0)
             self.vh[l].enqueue_fill(0)
+            self.kt[l].enqueue_fill(0)
+        self.kt_upto = 0
         self.ids.enqueue_fill(0)
         self.xn.enqueue_fill(0)
         self.att.enqueue_fill(0)
@@ -375,6 +387,7 @@ struct Qwen3(Movable):
         while c0 < count:
             var c = min(PMAX, count - c0)
             self.prefill_batch(p0 + c0, c, c0 + c == count)
+            self.kt_upto = p0 + c0 + c
             c0 += c
 
     def prefill_batch(mut self, p0: Int, count: Int, last: Bool) raises:
@@ -409,14 +422,30 @@ struct Qwen3(Movable):
                     self.kh[l], self.vh[l], self.qp, Int32(p0), Int32(Rr), grid_dim=Dim(H + 2 * KVH, count),
                     block_dim=64)
                 self.tick("p: q/k norm, RoPE")
-                ctx.enqueue_function[lg.p_scores_packed[HD]](self.qp, self.kc[l], self.pscores, nq, Int32(KVH),
+                if self.tr:  # K transposed (keys contiguous), scores key-major, P as packed A tiles
+                    var k0 = min(self.kt_upto, p0)  # with what decode wrote since the last batch
+                    var nt = p0 + count - k0
+                    ctx.enqueue_function[lg.k_transpose](self.kc[l], self.kt[l], Int32(k0),
+                                                         Int32(p0 + count), Int32(KVH * HD), Int32(kcap),
+                                                         grid_dim=groups(nt * KVH * HD, 64), block_dim=64)
+                    ctx.enqueue_function[lg.p_scores_t[HD]](self.qp, self.kt[l], self.pscores, nq, Int32(KVH),
+                                                            Int32(Rr), Int32(kcap), Int32(p0),
+                                                            grid_dim=Dim(Rr // 64, H, (p0 + Rr) // 64), block_dim=64)
+                    ctx.enqueue_function[lg.p_softmax_t](self.pscores, self.pk, c, Int32(Rr), Int32(kcap), Int32(p0),
+                                                         grid_dim=Dim(Rr // 64, H), block_dim=64)
+                    ctx.enqueue_function[lg.p_values_pk[HD]](self.pk, self.vc[l], self.att, nq, Int32(KVH), Int32(H),
                                                              Int32(Rr), Int32(kcap), Int32(p0),
-                                                             grid_dim=Dim(Rr // 64, H, (p0 + Rr) // 64), block_dim=64)
-                ctx.enqueue_function[lg.p_softmax](self.pscores, c, Int32(Rr), Int32(kcap), Int32(p0),
-                                                   grid_dim=Dim(H, Rr), block_dim=64)
-                ctx.enqueue_function[lg.p_values[HD]](self.pscores, self.vc[l], self.att, nq, Int32(KVH), Int32(H),
-                                                      Int32(Rr), Int32(kcap), Int32(p0),
-                                                      grid_dim=Dim(Rr // 64, H * (HD // 64)), block_dim=64)
+                                                             grid_dim=Dim(Rr // 64, H * (HD // 64)), block_dim=64)
+                else:
+                    ctx.enqueue_function[lg.p_scores_packed[HD]](self.qp, self.kc[l], self.pscores, nq, Int32(KVH),
+                                                                 Int32(Rr), Int32(kcap), Int32(p0),
+                                                                 grid_dim=Dim(Rr // 64, H, (p0 + Rr) // 64),
+                                                                 block_dim=64)
+                    ctx.enqueue_function[lg.p_softmax](self.pscores, c, Int32(Rr), Int32(kcap), Int32(p0),
+                                                       grid_dim=Dim(H, Rr), block_dim=64)
+                    ctx.enqueue_function[lg.p_values[HD]](self.pscores, self.vc[l], self.att, nq, Int32(KVH),
+                                                          Int32(H), Int32(Rr), Int32(kcap), Int32(p0),
+                                                          grid_dim=Dim(Rr // 64, H * (HD // 64)), block_dim=64)
             else:  # gemma4's: a row block's every key block in a workgroup, scores [row][head][key]
                 ctx.enqueue_function[q4bk.p_qk_norm_rope](self.mix, self.floats[n + "q_norm"],
                                                           self.floats[n + "k_norm"], self.rope, self.kc[l], self.vc[l],

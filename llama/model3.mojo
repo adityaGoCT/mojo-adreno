@@ -63,6 +63,9 @@ struct Llama3(Movable):
     var kh: List[DeviceBuffer[DType.float16]]  # the cache in fp16 too (RoPE writes both): decode's attention reads it
     var vh: List[DeviceBuffer[DType.float16]]
     var kv16: Bool  # decode attention over kh, vh (LLAMA_KV16=0: over kc, vc)
+    var tr: Bool  # the prompt's attention with the operands in the 840's fast layouts (LLAMA_PATTN=lg: lg's first kernels)
+    var kt: List[DeviceBuffer[DType.float32]]  # K transposed, [KVH x HD][CAP] (lg.k_transpose), for lg.p_scores_t
+    var pk: DeviceBuffer[DType.float32]  # the prompt's P as packed A tiles (lg.p_softmax_t), allocated by prefill
     var xa: DeviceBuffer[DType.float16]  # lkh's X: fp16 R tiles of up to CAP rows of the widest k
     var part: DeviceBuffer[DType.float16]  # lkh's fp16 partial products, a K chunk each
     var nsc: DeviceBuffer[DType.float32]  # lg.norm_scale's per-row scales (CAP rows)
@@ -153,6 +156,13 @@ struct Llama3(Movable):
             self.kh.append(k)
             self.vh.append(v)
         self.kv16 = getenv("LLAMA_KV16") != "0"
+        self.tr = getenv("LLAMA_PATTN") != "lg"
+        self.kt = List[DeviceBuffer[DType.float32]]()
+        for _ in range(self.L if self.tr else 0):
+            var k = ctx.enqueue_create_buffer[DType.float32](self.CAP * self.KVH * self.HD)
+            k.enqueue_fill(0)
+            self.kt.append(k)
+        self.pk = ctx.enqueue_create_buffer[DType.float32](1)
         var kmax = max(D, self.F, self.H * self.HD)
         var nmax = max(groups(D, GCH) * max(self.QKV, 2 * self.F), groups(max(self.F, self.H * self.HD), GCH) * D)
         self.pch = max(128, Int(getenv("LLAMA_PCH", "512")) // 128 * 128)
@@ -967,6 +977,28 @@ struct Llama3(Movable):
         var r = Int32(rows)
         var a = Int32(p0)
         var kb = (p0 + rows) // 64
+        if self.tr:  # K transposed (keys contiguous), the scores key-major, P as packed A tiles: lg.p_scores_t etc.
+            var w = self.KVH * self.HD
+            ctx.enqueue_function[lg.k_transpose](self.kc[l], self.kt[l], a, Int32(p0 + n), Int32(w), cap,
+                                                 grid_dim=groups(n * w, 64), block_dim=64)
+            if self.HD == 64:
+                ctx.enqueue_function[lg.p_scores_t[64]](qp, self.kt[l], pscores, nq, Int32(self.KVH), r, cap, a,
+                                                        grid_dim=Dim(rows // 64, H, kb), block_dim=64)
+            else:
+                ctx.enqueue_function[lg.p_scores_t[128]](qp, self.kt[l], pscores, nq, Int32(self.KVH), r, cap, a,
+                                                         grid_dim=Dim(rows // 64, H, kb), block_dim=64)
+            self.tick("attention: Q K^T")
+            ctx.enqueue_function[lg.p_softmax_t](pscores, self.pk, Int32(n), r, cap, a, grid_dim=Dim(rows // 64, H),
+                                                 block_dim=64)
+            self.tick("attention: softmax")
+            if self.HD == 64:
+                ctx.enqueue_function[lg.p_values_pk[64]](self.pk, self.vc[l], attr, nq, Int32(self.KVH), Int32(H), r,
+                                                         cap, a, grid_dim=Dim(rows // 64, H), block_dim=64)
+            else:
+                ctx.enqueue_function[lg.p_values_pk[128]](self.pk, self.vc[l], attr, nq, Int32(self.KVH), Int32(H), r,
+                                                          cap, a, grid_dim=Dim(rows // 64, H * 2), block_dim=64)
+            self.tick("attention: P V")
+            return
         if self.HD == 64:
             ctx.enqueue_function[lg.p_scores_packed[64]](qp, self.kc[l], pscores, nq, Int32(self.KVH), r, cap, a,
                                                          grid_dim=Dim(rows // 64, H, kb), block_dim=64)
@@ -1052,6 +1084,8 @@ struct Llama3(Movable):
         var actr = ctx.enqueue_create_buffer[DType.float32](R * self.F)
         var yr = ctx.enqueue_create_buffer[DType.float32](R * D)
         var pscores = ctx.enqueue_create_buffer[DType.float32](R * H * self.CAP)
+        if self.tr:
+            self.pk = ctx.enqueue_create_buffer[DType.float32](R * H * self.CAP)
         var qp = ctx.enqueue_create_buffer[DType.float32](R * H * HD if self.gemmq else 1)  # lg.rope_pack's q
         if self.prof:
             ctx.synchronize()
@@ -1104,6 +1138,8 @@ struct Llama3(Movable):
         var actr = ctx.enqueue_create_buffer[DType.float32](rows * self.F)
         var yr = ctx.enqueue_create_buffer[DType.float32](rows * D)
         var pscores = ctx.enqueue_create_buffer[DType.float32](rows * H * self.CAP)
+        if self.tr:
+            self.pk = ctx.enqueue_create_buffer[DType.float32](rows * H * self.CAP)
         var qp = ctx.enqueue_create_buffer[DType.float32](rows * H * HD if self.gemmq else 1)  # lg.rope_pack's q
         if self.k850:
             self.fa = [ctx.enqueue_create_buffer[DType.float16](rows * H * HD),

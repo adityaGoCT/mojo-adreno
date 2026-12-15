@@ -51,11 +51,12 @@ allows benchmarking.
 | Qwen3.5-4B, 4,096 tokens, QDC QRD | Prompt | Decode |
 |---|---|---|
 | Mojo before | 13.1 s | 49.9 ms (20.0 tokens/s) |
-| **Mojo** (`QWEN35_GEMM=q QWEN35_CTX=4224`) | **10.27 s (399 tokens/s)** | **47.9 ms (20.9 tokens/s)** |
+| Mojo, lg's first prompt attention (`QWEN35_PATTN=lg`) | 10.27-10.28 s (399 tokens/s) | 47.9-48.0 ms |
+| **Mojo** (`QWEN35_GEMM=q QWEN35_CTX=4224`) | **9.31 s (440 tokens/s; 9.306-9.311)** | **47.9 ms (20.9 tokens/s; 47.7-48.1)** |
 | llama.cpp (no lib, fa 1 / lib, fa 1 / lib, fa 0) | 12.2 / 8.9 / 9.7 s (336 / 461 / 422 tokens/s) | 18.3 / 18.4 / 18.4 tokens/s (54.5 ms) |
 
 The token pick on the GPU and a decode attention split over chunks of positions were already in place, and the
-2,560-wide rows already use all 64 lanes of a workgroup. Two changes:
+2,560-wide rows already use all 64 lanes of a workgroup. Three changes:
 - **An fp16 copy of the K/V cache.** `qk_norm_rope` writes both, and decode's `attn_part16` reads half the bytes:
   8 layers × 4 heads × 256, K and V, is 64 KB a position in fp32, 268 MB a token at 4K. The fp16 copy takes decode
   from 49.8 ms to 47.9. `QWEN35_KV16=0` reads the fp32 cache.
@@ -63,8 +64,12 @@ The token pick on the GPU and a decode attention split over chunks of positions 
   `p_values`: one 64 × 64 score tile a workgroup, scores [head][row][key]). `qk_norm_rope` also writes q as their
   A tiles. The 8 layers' attention went from 4.3 to 1.9 s (`QWEN35_PROFILE=prefill`). `QWEN35_PATTN=g4k` runs
   gemma4's kernels.
+- **The same three steps with every operand in the 840's fast layout** (`lg.p_scores_t`, `p_softmax_t`,
+  `p_values_pk`; see `../qwen3_4b/README.md`): K from a transposed copy, the scores key-major, P as packed A tiles.
+  10.27 → 9.31 s, for another 143 MB (the transposed copy).
 
-Checks: the logits are bit-identical with either prompt attention. With the fp16 cache, the same 48 tokens, KL ≤
+Checks: the logits are bit-identical between gemma4's kernels and lg's first ones; the new layouts give the same 48
+tokens, KL 9.5e-6 on the prompt's last row. With the fp16 cache, the same 48 tokens, KL ≤
 1.4e-7 against the fp32 cache. The answer starts "Thinking Process: 1. **Analyze the Request:** Input: A blog post
 titled "Mojo on Adreno, Part 4…". Where the prompt goes (profiled, which adds about 2 s): gate/up 2.9 s, down 2.1,
 q|k|v|z 1.5, out_proj 1.1, full attention 1.9, the delta rule 0.9.

@@ -327,8 +327,8 @@ when the export asks for it (`run3.py --maxpos 4608`):
   position: `lg.rope_pack`, `p_scores_packed`, `p_softmax` and `p_values` take the chunk's first position. Its
   scores cover every key up to the chunk's last row.
 
-`LLAMA_GEMV=old` and `LLAMA_ATTN=old` bring back the earlier kernels. `LLAMA_DECODE_LOGITS=<file>` saves every step's
-logits. The new model is [`unsloth/Llama-3.1-8B-Instruct`](https://huggingface.co/unsloth/Llama-3.1-8B-Instruct)
+`LLAMA_GEMV=old` and `LLAMA_ATTN=old` bring back the earlier kernels (`LLAMA_PATTN=lg`: the prompt's attention).
+`LLAMA_DECODE_LOGITS=<file>` saves every step's logits. The new model is [`unsloth/Llama-3.1-8B-Instruct`](https://huggingface.co/unsloth/Llama-3.1-8B-Instruct)
 (revision `4699cc75`, Meta's weights): 32 layers, hidden 4096, 32 query heads and 8 KV heads of 128, MLP 14,336, an
 untied head and llama3 RoPE scaling. `run3.py` exports it to 5.04 GB of int4.
 
@@ -362,16 +362,26 @@ The fp16 copy saves 8 ms a step on the 3B and 6–9 ms on the 8B. From 431 to 4,
 
 | 4,096-token prompt | Mojo | llama.cpp `pp4096` (no lib, fa 1 / lib, fa 0 / lib, fa 1) |
 |---|---|---|
-| Llama 3.2 3B | **15.1–15.6 s (263–272 tokens/s)**; 28.3 s with the unfused chunks | 9.2 / 10.7 / 6.6 s (444 / 382 / 624 tokens/s) |
-| Llama 3.1 8B | **35.4–36.8 s (111–116 tokens/s)** | not yet measured |
+| Llama 3.2 3B³ | **7.62 s (537 tokens/s; 7.618–7.625)**; 13.1 s with lg's first attention kernels (`LLAMA_PATTN=lg`) | 9.09 / 8.94 / 6.28 s (451 / 458 / 652 tokens/s) |
+| Llama 3.1 8B | 35.4–36.8 s (111–116 tokens/s) with lg's first attention kernels; not rerun | not yet measured |
+
+³ On a second QRD (15 December), the same build and settings. On the first one the 3B's prompt took 15.1–15.6 s
+with lg's first kernels (28.3 s with the unfused chunks), and llama.cpp 9.2 / 10.7 / 6.6 s.
 
 The 431-token prompts are unchanged on this phone: 353–359 ms on the 1B and 948–959 ms on the 3B.
 
-The 4K prompt is where llama.cpp stays ahead. On the 3B (`LLAMA_PROFILE=1`) attention takes 8.7 s of 16.9: Q K^T 2.8,
-softmax 2.1, P V 3.9. The products take 6.6. Those three attention kernels write and read a full score matrix in
-fp32. A flash-attention prompt kernel (scores kept on chip) is the next step. The answer to the 4K prompt
-(`prompts/long4k.txt`: the start of `BLOG-COOPMAT.md`, then "Summarize the text above in three sentences.") starts
-"The author of the text has successfully…" on the 3B.
+The 4K prompt's attention first took 8.7 s of 16.9 on the 3B (`LLAMA_PROFILE=1`): Q K^T 2.8, softmax 2.1, P V 3.9.
+`lg.p_scores_t`, `p_softmax_t` and `p_values_pk` now run the same three steps with every operand in the layout the
+840's cooperative products want. K comes from a transposed copy (`lg.k_transpose`), the scores go key-major, and P is
+written as packed A tiles; `../qwen3_4b/README.md` has the per-kernel numbers. The transposed copy is another
+528 MB on the 3B at 4,608 positions. Profiled again (a wait after each
+launch: 10.5 s), attention takes 3.1 s: Q K^T 0.95, softmax 1.26, P V 0.90. The products take 5.2: gate/up 2.3, down
+1.5, q/k/v 0.85, o 0.55. With the new kernels Mojo is ahead of llama.cpp's own kernels and 1.21x behind Qualcomm's
+library. A flash kernel (scores kept on chip) runs slower on this driver; see the comment over `p_scores_t` in
+`kernels/lg.mojo`. Against lg's first kernels: the same 48 tokens, KL 2e-4 on the prompt's last row (fp32 sums in a
+different order through 28 layers; decode's rows: median 2.9e-5, max 2.7e-4). Chunks of 512 and 1024 give identical
+logits. The answer to the 4K prompt (`prompts/long4k.txt`: the start of `BLOG-COOPMAT.md`, then "Summarize the text
+above in three sentences.") starts "The author of the text has successfully…" on the 3B.
 
 ### A/B against GLSL: what the route through LLVM IR cost
 

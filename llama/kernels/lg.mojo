@@ -499,3 +499,109 @@ def p_values[HD: Int](pr: F32, vc: F32, y: F32, nq: Int32, kvh: Int32, heads: In
         acc = a.multiply_add(b, acc)
     var oy = Int(heads) * HD
     acc.store(y.unsafe_offset(i0 * oy + h * HD + c * 64), oy)
+
+
+# ---- the prompt's attention with the operands in the 840's fast layouts -------------------------------------------
+# The 840's cooperative products run fastest with A as contiguous 64 x 8 tiles and B with its rows (N) contiguous. For
+# one Qwen3-4B layer over a 4,096-token prompt (32 heads of 128): Q K^T from rope_pack's packed q and K transposed (kt,
+# [kv head][HD][capacity], keys contiguous) takes 34 ms where p_scores_packed (K column-major from the position-major
+# cache) takes 108; P V with P as packed A tiles 30-38 where p_values (P rows `capacity` apart) takes 107. The scores go
+# key-major, so that p_softmax_t (a lane a row) reads and writes contiguously: 55 ms where p_softmax takes 66 (and 105
+# writing packed tiles a row a workgroup). The three: 119 ms against 274, the same output within 2e-6.
+# A flash kernel (scores on chip) loses here: the driver keeps one accumulator alive at a time (it runs out of registers
+# for an O accumulator held across the S products, even 64 x 16 with 64 x 16), so O has to pass through shared memory
+# every key block, and that costs more than the score matrix's trip through memory (vla/kernels/vattn.mojo's form,
+# 476 ms). Nor does it pay to have the scores kernel also emit each 64-key tile's row max and sum, so that the softmax
+# reads the scores once: the softmax drops to 37 ms, but the tile's trip through shared memory for the stats (the
+# driver will not store one accumulator twice) adds as much to the scores kernel (30 -> 41-52 ms).
+
+
+def p_scores_t[HD: Int](qp: F32, kt: F32, y: F32, nq: Int32, kvh: Int32, rows: Int32, capacity: Int32, p0: Int32):
+    """Q K^T with q from rope_pack (packed A tiles) and K from kt ([kv head][HD][capacity], keys contiguous). The scores
+    go key-major for p_softmax_t: [head][rows / 64][capacity][64], the 64 rows of a key contiguous. Grid: row blocks x
+    heads x key blocks (to the last row's position), block 64."""
+    var i = Int(block_idx.x)
+    var j = Int(block_idx.z)
+    if j > Int(p0) // 64 + i:
+        return
+    var h = Int(block_idx.y)
+    var nr = Int(rows)
+    var g = h // Int(nq)
+    var cap = Int(capacity)
+    var qa = qp + (h * (nr // 64) + i) * (HD // 8) * 512
+    var kb = kt + g * HD * cap + 64 * j
+    var acc = CoopMatrix[DType.float32, 64, 64, ACCUMULATOR].zero()
+    comptime for d in range(0, HD, 8):
+        var at = CoopMatrix[DType.float32, 64, 8, MATRIX_A].load(qa.unsafe_offset((d // 8) * 512), 8)
+        var bt = CoopMatrix[DType.float32, 8, 64, MATRIX_B].load(kb.unsafe_offset(d * cap), cap)
+        acc = at.multiply_add(bt, acc)
+    acc.store[row_major=False](y.unsafe_offset(((h * (nr // 64) + i) * cap + 64 * j) * 64), 64)
+
+
+def p_softmax_t(st: F32, pk: F32, count: Int32, rows: Int32, capacity: Int32, p0: Int32):
+    """The softmax of p_scores_t's rows, lane r taking row 64 block_idx.x + r of head block_idx.y: a pass for the
+    maximum and the sum (online), then P = exp(s - max) / sum as packed A tiles for p_values_pk, [head][rows / 64]
+    [capacity / 8][64][8]. Keys past the row (to its block's end) and padding rows (row >= count) get zeros. Every
+    read and write is contiguous across the lanes."""
+    var r = Int(thread_idx.x)
+    var i = Int(block_idx.x)
+    var h = Int(block_idx.y)
+    var cap = Int(capacity)
+    var blk = (h * (Int(rows) // 64) + i) * cap
+    var s = st + blk * 64 + r
+    var out = pk + blk * 64 + r * 8
+    var row = 64 * i + r
+    var last = Int(p0) + row if row < Int(count) else -1
+    var end = Int(p0) + 64 * i + 64
+    var m = Float32(-3.0e38)
+    var l = Float32(0)
+    for k0 in range(0, end, 8):
+        var x = SIMD[DType.float32, 8]()
+        comptime for e in range(8):
+            x[e] = s[(k0 + e) * 64]
+        comptime for e in range(8):
+            if k0 + e > last:
+                x[e] = Float32(-3.0e38)
+        var mn = max(m, x.reduce_max())
+        l = l * exp(m - mn) + exp(x - mn).reduce_add()
+        m = mn
+    var inv = 1 / l if last >= 0 else Float32(0)
+    for k0 in range(0, end, 8):
+        var p = SIMD[DType.float32, 8]()
+        comptime for e in range(8):
+            var x = s[(k0 + e) * 64]
+            p[e] = exp(x - m) * inv if k0 + e <= last else Float32(0)
+        out.unsafe_offset(k0 * 64).store(p)
+
+
+def p_values_pk[HD: Int](pk: F32, vc: F32, y: F32, nq: Int32, kvh: Int32, heads: Int32, rows: Int32, capacity: Int32,
+                         p0: Int32):
+    """p_values with P from p_softmax_t (packed A tiles); V straight from the position-major cache (B rows
+    contiguous). Grid: (rows / 64, heads x HD / 64), block 64."""
+    comptime C = HD // 64
+    var h = Int(block_idx.y) // C
+    var c = Int(block_idx.y) % C
+    var i0 = Int(block_idx.x) * 64
+    var cap = Int(capacity)
+    var row = Int(kvh) * HD
+    var g = h // Int(nq)
+    var pa = pk + (h * (Int(rows) // 64) + i0 // 64) * (cap // 8) * 512
+    var acc = CoopMatrix[DType.float32, 64, 64, ACCUMULATOR].zero()
+    for t0 in range(0, Int(p0) + i0 + 64, 8):
+        var a = CoopMatrix[DType.float32, 64, 8, MATRIX_A].load(pa.unsafe_offset((t0 // 8) * 512), 8)
+        var b = CoopMatrix[DType.float32, 8, 64, MATRIX_B].load(vc.unsafe_offset(t0 * row + g * HD + c * 64), row)
+        acc = a.multiply_add(b, acc)
+    var oy = Int(heads) * HD
+    acc.store(y.unsafe_offset(i0 * oy + h * HD + c * 64), oy)
+
+
+def k_transpose(kc: F32, kt: F32, p_from: Int32, p_to: Int32, width: Int32, capacity: Int32):
+    """kt[c][p] = kc[p][c] for positions p_from .. p_to - 1 (width values a position: kv heads x HD), for p_scores_t.
+    Consecutive threads take consecutive positions of a column: the writes are contiguous."""
+    var e = global_idx.x
+    var n = Int(p_to) - Int(p_from)
+    if e >= n * Int(width):
+        return
+    var c = e // n
+    var p = Int(p_from) + e % n
+    kt[c * Int(capacity) + p] = kc[p * Int(width) + c]

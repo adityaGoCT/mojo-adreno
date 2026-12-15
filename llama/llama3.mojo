@@ -16,6 +16,8 @@
 #     LLAMA_CH=2048             the fused path's products in K chunks of 2048 instead of 1024 (faster, less accurate)
 #     LLAMA_QKV=0|21|22|42      LLAMA_GEMM=k: q|k|v without the RoPE epilogue (0), or its tiling (subgroups WM WN)
 #     LLAMA_PREFILL_REPS=<r>    before the run: a warm-up prefill, then r timed prefills (and the best of them)
+#     LLAMA_PATTN=lg            the prompt's attention on lg.mojo's first packed kernels (default: p_scores_t,
+#                               p_softmax_t, p_values_pk: the operands in the 840's fast layouts)
 #
 # Then up to <max new> tokens are generated greedily (argmax on the CPU). Output: "tok <id> <ms>" for each.
 from std.os import getenv
