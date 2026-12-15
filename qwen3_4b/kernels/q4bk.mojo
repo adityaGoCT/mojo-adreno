@@ -17,6 +17,7 @@ from max.gpu.primitives.warp import sum as warp_sum, shuffle_xor
 import qwen3k
 
 comptime F32 = UnsafePointer[Float32, MutAnyOrigin]
+comptime F16 = UnsafePointer[Float16, MutAnyOrigin]
 
 comptime EPS = Float32(1e-6)
 comptime QKV = 6144  # q (32 x 128) | k (8 x 128) | v (8 x 128)
@@ -39,18 +40,58 @@ def add_norm(x: F32, y: F32, w: F32, xn: F32, n: Int32, add: Int32):
         xn[o + j] = x[o + j] * r * w[j]
 
 
+@always_inline
+def half_row(kc: F32, vc: F32, kh: F16, vh: F16, pos: Int):
+    """After qwen3k._qk_norm_rope in the same lane: its K or V cache values at pos into the fp16 cache (lane d of
+    head h has d and d + 64; heads 32-39 are k, 40-47 v)."""
+    var h = global_idx.x // 64
+    var d = global_idx.x % 64
+    if h >= 32:
+        var o = pos * 1024 + ((h - 32) if h < 40 else (h - 40)) * 128 + d
+        if h < 40:
+            kh[o] = kc[o].cast[DType.float16]()
+            kh[o + 64] = kc[o + 64].cast[DType.float16]()
+        else:
+            vh[o] = vc[o].cast[DType.float16]()
+            vh[o + 64] = vc[o + 64].cast[DType.float16]()
+
+
+def qk_norm_rope_h(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, kh: F16, vh: F16, position: Int32):
+    """qwen3k.qk_norm_rope (one token), the K/V row also into the fp16 cache kh, vh (decode's attn_part16)."""
+    qwen3k._qk_norm_rope(qkv, wq, wk, table, kc, vc, position)
+    half_row(kc, vc, kh, vh, Int(position))
+
+
 def p_qk_norm_rope(qkv: qwen3k.F32, wq: qwen3k.F32, wk: qwen3k.F32, table: qwen3k.F32, kc: qwen3k.F32,
-                   vc: qwen3k.F32, p0: Int32):
+                   vc: qwen3k.F32, kh: F16, vh: F16, p0: Int32):
     """qwen3k's qk_norm_rope for row block_idx.y of a prefill batch, at position p0 + row (48 workgroups of 64 a row:
-    q heads, k heads, v heads); then q times 1 / sqrt(128), the scale the matrix-unit scores (g4k.p_scores_mma)
-    leave out."""
+    q heads, k heads, v heads), K and V into the fp16 cache too; then q times 1 / sqrt(128), the scale the
+    matrix-unit scores (g4k.p_scores_mma) leave out."""
     var row = Int(block_idx.y)
     qwen3k._qk_norm_rope(qkv.unsafe_offset(row * QKV), wq, wk, table, kc, vc, Int32(Int(p0) + row))
+    half_row(kc, vc, kh, vh, Int(p0) + row)
     var h = global_idx.x // 64
     if h < 32:  # this lane's own two q values
         var i = row * QKV + h * 128 + global_idx.x % 64
         qkv[unsafe_offset=i] *= SCALE
         qkv[unsafe_offset=i + 64] *= SCALE
+
+
+def p_qk_norm_rope_pack(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, kh: F16, vh: F16, qp: F32,
+                        p0: Int32, rows: Int32):
+    """p_qk_norm_rope for llama/kernels/lg.mojo's prompt attention (p_scores_packed, p_softmax, p_values): q, scaled,
+    goes to lg's A tiles [head][rows / 64][128 / 8][64][8] (each 64 x 8 tile contiguous) instead of back into the row.
+    Grid: 48 heads of 64 lanes x the batch's rows."""
+    var row = Int(block_idx.y)
+    qwen3k._qk_norm_rope(qkv.unsafe_offset(row * QKV), wq, wk, table, kc, vc, Int32(Int(p0) + row))
+    half_row(kc, vc, kh, vh, Int(p0) + row)
+    var h = global_idx.x // 64
+    if h < 32:  # this lane's own two q values, d and d + 64
+        var d = global_idx.x % 64
+        var src = row * QKV + h * 128 + d
+        var tile = (h * (Int(rows) // 64) + row // 64) * 16
+        qp[((tile + d // 8) * 64 + row % 64) * 8 + d % 8] = qkv[src] * SCALE
+        qp[((tile + (d + 64) // 8) * 64 + row % 64) * 8 + d % 8] = qkv[src + 64] * SCALE
 
 
 # ---- decode attention in chunks of positions (flash-decoding) --------------------------------------------------------
@@ -71,6 +112,17 @@ def attn_part(qkv: F32, kc: F32, vc: F32, pv: F32, pm: F32, pos: Int32):
     sum exp(s - m) V (pv[c, h, :]); scores are q . k / sqrt(128), q as qwen3k.qk_norm_rope leaves it. A K row is read
     by 16 lanes together (8 of its 128 floats each: two coalesced 256-byte loads, then a shuffle sum over the 16), four
     positions at a time; for the values lane d takes dimensions d and d + 64."""
+    _attn_part[DType.float32](qkv, kc, vc, pv, pm, pos)
+
+
+def attn_part16(qkv: F32, kh: F16, vh: F16, pv: F32, pm: F32, pos: Int32):
+    """attn_part over the fp16 cache: half the bytes (at 4,096 positions 0.6 GB a token instead of 1.2)."""
+    _attn_part[DType.float16](qkv, kh, vh, pv, pm, pos)
+
+
+@always_inline
+def _attn_part[KT: DType](qkv: F32, kc: UnsafePointer[Scalar[KT], MutAnyOrigin],
+                          vc: UnsafePointer[Scalar[KT], MutAnyOrigin], pv: F32, pm: F32, pos: Int32):
     var sq = stack_allocation[NQ * 128, Float32, address_space=AddressSpace.SHARED]()
     var ss = stack_allocation[NQ * CH, Float32, address_space=AddressSpace.SHARED]()
     var g = Int(block_idx.x)
@@ -91,7 +143,7 @@ def attn_part(qkv: F32, kc: F32, vc: F32, pv: F32, pm: F32, pos: Int32):
         var t = i * 4 + grp
         var kv = SIMD[DType.float32, 8](0)
         if t < n:
-            kv = (kc + ((t0 + t) * 1024 + g * 128 + l * 8)).load[width=8]()
+            kv = (kc + ((t0 + t) * 1024 + g * 128 + l * 8)).load[width=8]().cast[DType.float32]()
         var d0 = (q0 * kv).reduce_add()
         var d1 = (q1 * kv).reduce_add()
         var d2 = (q2 * kv).reduce_add()
@@ -124,8 +176,8 @@ def attn_part(qkv: F32, kc: F32, vc: F32, pv: F32, pm: F32, pos: Int32):
     var a0 = SIMD[DType.float32, NQ](0)
     var a1 = SIMD[DType.float32, NQ](0)
     for t in range(n):
-        var v0 = vb[t * 1024]
-        var v1 = vb[t * 1024 + 64]
+        var v0 = vb[t * 1024].cast[DType.float32]()
+        var v1 = vb[t * 1024 + 64].cast[DType.float32]()
         comptime for j in range(NQ):
             var p = ss[j * CH + t]
             tot[j] += p

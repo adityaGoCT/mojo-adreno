@@ -38,6 +38,32 @@ prompt), each run after the battery cooled to 30 °C.
 - **Prefill is compute-bound** on the fp32 cooperative matrices: the projections run at ~2.0 TFLOP/s (the 840's fp32
   64 × 64 × 8 product measured 2.48). A 404-token prompt pays for 512 rows (gemm_q4's 128-row tiles).
 
+## A 4,096-token prompt
+
+On a QDC SM8850 QRD (Adreno 840, Android 16), the prompt is `prompts/long4k.txt` in the chat template, thinking on:
+the start of `../BLOG-COOPMAT.md`, then "Summarize the text above in three sentences.", 4,096 tokens. The model then
+generates 48 greedy tokens. Each run starts after the GPU cools to 45 °C, with no warm-up run; three runs each. Decode
+is the program's mean over the 47 steps after the first token. llama.cpp was not run: its Q4_0 GGUF of Qwen3-4B is not on this phone.
+
+| Qwen3-4B, 4,096 tokens, QDC QRD | Prompt | Decode |
+|---|---|---|
+| Mojo before | 38.6 s (106 tokens/s) | 59.6 ms (16.8 tokens/s) |
+| **Mojo** (`QWEN3_GEMM=q QWEN3_CTX=4224`) | **18.3 s (223 tokens/s)** | **50.4 ms (19.9 tokens/s)** |
+
+The token pick on the GPU and the chunked decode attention were already in place, and the 2,560-wide rows already use
+all 64 lanes of a workgroup. Two changes:
+- **An fp16 copy of the K/V cache.** `q4bk.qk_norm_rope_h` and `p_qk_norm_rope` write both, and decode's
+  `attn_part16` reads half the bytes. At 4K, 288 KB a position is 1.18 GB a token in fp32, 0.59 GB in fp16: decode
+  went from 60.0 ms to 50.4. `QWEN3_KV16=0` reads the fp32 cache.
+- **The prompt's attention on `../llama/kernels/lg.mojo`'s kernels** (`p_scores_packed`, `p_softmax`, `p_values`:
+  one 64 × 64 score tile a workgroup, scores [head][row][key]). `q4bk.p_qk_norm_rope_pack` writes q as their A
+  tiles. 38.6 → 18.3 s. `QWEN3_PATTN=g4k` runs gemma4's kernels.
+
+Checks: the logits are bit-identical with either prompt attention. With the fp16 cache, the same 48 tokens, KL ≤
+3.4e-6 against the fp32 cache. The answer starts "<think> Okay, let's see. The user wants a summary of the provided
+text in three sentences." Attention is still 11.6 s of the prompt's 21.2 (profiled): 36 layers × 32 heads, with the
+fp32 score matrix written to memory and read back. A flash-attention kernel that keeps the scores on chip is next.
+
 ## Against Pipette (Liquid AI's on-device benchmark)
 
 `../lfm2/pipette.py gpu --model qwen3-4b` runs Pipette's protocol (see `../lfm2/README.md`): a 1,024-token prompt
@@ -267,7 +293,6 @@ The program's switches (`qwen3_4b.mojo`):
   prefill ran 6.5× its GPU's.
 - **An 8-bit storage** (int8 rows with a scale per 64, as `../gemma4`'s `--storage int8`) for the bf16 agreement.
   Q4_0 alone costs KL 0.05-0.17 here. At 4.1 GB with the Q6_K head, decode would be about 70 ms.
-- **fp16 K/V cache**: half the attention's bytes at long contexts (5-6 ms → ~3 at 1,100 positions).
 - **Prefill padding**: a 64-row tile for the batch's last rows would take a 404-token prompt from 512 rows of work
   to 448.
 - **`QWEN3_GEMM=q` for LFM2 and Qwen3.5**, which share `gemm_q4`; and `pack_x` fused into the producer of X (the

@@ -15,6 +15,7 @@ from std.time import perf_counter_ns
 from max.gpu.host import DeviceBuffer, DeviceContext, Dim
 
 import g4k
+import lg
 import lk
 import lkh
 import lk850
@@ -66,6 +67,9 @@ struct Qwen35(Movable):
     var bytes: Int
     var kc: List[DeviceBuffer[DType.float32]]
     var vc: List[DeviceBuffer[DType.float32]]
+    var kh: List[DeviceBuffer[DType.float16]]  # the cache in fp16 too (qk_norm_rope writes both): decode reads it
+    var vh: List[DeviceBuffer[DType.float16]]
+    var kv16: Bool  # decode attention over kh, vh (QWEN35_KV16=0: over kc, vc)
     var conv: List[DeviceBuffer[DType.float32]]  # [3, 8192]: the conv inputs of the last three positions (slot p % 3)
     var S: List[DeviceBuffer[DType.float32]]  # [32 heads, 128 v, 128 k]
     var rope: DeviceBuffer[DType.float32]
@@ -83,7 +87,9 @@ struct Qwen35(Movable):
     var act: DeviceBuffer[DType.float32]
     var pv: DeviceBuffer[DType.float32]  # decode attention in chunks of 32 positions: [chunks, 16 heads, 256]
     var pm: DeviceBuffer[DType.float32]  # [chunks, 32]: each head's highest score, then its sum of exp
-    var pscores: DeviceBuffer[DType.float32]  # prefill: [PMAX rows, 16 heads, CAP + PAD] (g4k)
+    var pscores: DeviceBuffer[DType.float32]  # prefill: [PMAX rows, 16 heads, CAP + PAD] (g4k; lg: [heads, rows, ...])
+    var qp: DeviceBuffer[DType.float32]  # prefill: q as lg.p_scores_packed's A tiles
+    var packed: Bool  # prefill attention with lg's packed kernels (QWEN35_PATTN=g4k: gemma4's)
     var logits: DeviceBuffer[DType.float32]
     var dump: String  # prefill: append each layer's residual stream rows (fp32) to this file (stage checks)
     var prof: Bool  # wait after each launch and add its time to times[kind] (QWEN35_PROFILE)
@@ -134,6 +140,9 @@ struct Qwen35(Movable):
         var row = self.KVH * HD
         self.kc = List[DeviceBuffer[DType.float32]]()
         self.vc = List[DeviceBuffer[DType.float32]]()
+        self.kh = List[DeviceBuffer[DType.float16]]()
+        self.vh = List[DeviceBuffer[DType.float16]]()
+        self.kv16 = True
         self.conv = List[DeviceBuffer[DType.float32]]()
         self.S = List[DeviceBuffer[DType.float32]]()
         self.slot = List[Int]()
@@ -147,6 +156,8 @@ struct Qwen35(Movable):
                 self.slot.append(len(self.kc))
                 self.kc.append(ctx.enqueue_create_buffer[DType.float32]((self.CAP + PAD) * row))
                 self.vc.append(ctx.enqueue_create_buffer[DType.float32]((self.CAP + PAD) * row))
+                self.kh.append(ctx.enqueue_create_buffer[DType.float16]((self.CAP + PAD) * row))
+                self.vh.append(ctx.enqueue_create_buffer[DType.float16]((self.CAP + PAD) * row))
         self.rope = ctx.enqueue_create_buffer[DType.float32](rope_rows * q35k.ROT)
         self.ids = ctx.enqueue_create_buffer[DType.int32](self.CAP + PMAX)
         self.x = ctx.enqueue_create_buffer[DType.float32](PMAX * D)
@@ -163,6 +174,8 @@ struct Qwen35(Movable):
         self.pv = ctx.enqueue_create_buffer[DType.float32](groups(self.CAP, q35k.CH) * self.H * HD)
         self.pm = ctx.enqueue_create_buffer[DType.float32](groups(self.CAP, q35k.CH) * 2 * self.H)
         self.pscores = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * (self.CAP + PAD))
+        self.qp = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * HD)
+        self.packed = True
         self.logits = ctx.enqueue_create_buffer[DType.float32](self.V)
         self.dump = ""
         self.prof = False
@@ -187,6 +200,8 @@ struct Qwen35(Movable):
         for i in range(len(self.kc)):
             self.kc[i].enqueue_fill(0)
             self.vc[i].enqueue_fill(0)
+            self.kh[i].enqueue_fill(0)
+            self.vh[i].enqueue_fill(0)
         for i in range(len(self.S)):
             self.S[i].enqueue_fill(0)
             self.conv[i].enqueue_fill(0)
@@ -442,13 +457,31 @@ struct Qwen35(Movable):
             self.gemm(n + "qkvg", self.xn, self.mix, self.QKVG, D, rows)
         self.tick("full: q|k|v|gate")
         ctx.enqueue_function[q35k.qk_norm_rope](self.mix, self.floats[n + "q_norm"], self.floats[n + "k_norm"],
-                                                self.rope, self.kc[i], self.vc[i], Int32(p0), Int32(self.QKVG),
+                                                self.rope, self.kc[i], self.vc[i], self.kh[i], self.vh[i], self.qp,
+                                                Int32(p0), Int32(self.QKVG), Int32(rows if self.packed else 0),
                                                 grid_dim=Dim(H + 2 * KVH, count), block_dim=64)
-        if rows == 0:
+        if rows == 0 and self.kv16:
+            ctx.enqueue_function[q35k.attn_part16](self.mix, self.kh[i], self.vh[i], self.pv, self.pm, Int32(p0),
+                                                   grid_dim=Dim(KVH, groups(p0 + 1, q35k.CH)), block_dim=64)
+        elif rows == 0:
             ctx.enqueue_function[q35k.attn_part](self.mix, self.kc[i], self.vc[i], self.pv, self.pm, Int32(p0),
                                                  grid_dim=Dim(KVH, groups(p0 + 1, q35k.CH)), block_dim=64)
+        if rows == 0:
             ctx.enqueue_function[q35k.attn_combine](self.pv, self.pm, self.mix, self.att, Int32(p0), grid_dim=H,
                                                     block_dim=64)
+        elif self.packed:  # lg's: a 64 x 64 score tile a workgroup, scores [head][row][key], q as packed A tiles
+            var kcap = self.CAP + PAD
+            var nq = Int32(H // KVH)
+            ctx.enqueue_function[lg.p_scores_packed[HD]](self.qp, self.kc[i], self.pscores, nq, Int32(KVH), Int32(rows),
+                                                         Int32(kcap), Int32(p0),
+                                                         grid_dim=Dim(rows // 64, H, (p0 + rows) // 64), block_dim=64)
+            ctx.enqueue_function[lg.p_softmax](self.pscores, Int32(count), Int32(rows), Int32(kcap), Int32(p0),
+                                               grid_dim=Dim(H, rows), block_dim=64)
+            ctx.enqueue_function[lg.p_values[HD]](self.pscores, self.vc[i], self.att, nq, Int32(KVH), Int32(H),
+                                                  Int32(rows), Int32(kcap), Int32(p0),
+                                                  grid_dim=Dim(rows // 64, H * (HD // 64)), block_dim=64)
+            ctx.enqueue_function[q35k.gate_mul](self.att, self.mix, Int32(count), Int32(self.QKVG),
+                                                grid_dim=groups(count * H * HD, 64), block_dim=64)
         else:
             var kcap = self.CAP + PAD
             var nq = Int32(H // KVH)

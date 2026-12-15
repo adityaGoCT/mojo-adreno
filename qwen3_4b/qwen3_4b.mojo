@@ -11,6 +11,8 @@
 #     QWEN3_WARM=n           run the prompt and two decode steps n times untimed first (pipelines and clocks warm up)
 #     QWEN3_PROFILE=1        decode steps wait after each launch; prints the time per kind of launch (ms a token)
 #     QWEN3_PROFILE=prefill  the same for the prompt
+#     QWEN3_PATTN=g4k        prefill attention with gemma4's kernels (default: llama/kernels/lg.mojo's packed ones)
+#     QWEN3_KV16=0           decode attention over the fp32 K/V cache (default: its fp16 copy, half the bytes)
 #     QWEN3_ATTN=qwen3k      decode attention with qwen3k's attn_scores + attn_values (a workgroup a query head's half
 #                            walking every position) instead of q4bk's chunks of 32 positions (attn_part, attn_combine)
 #     QWEN3_SKIP=a,b         decode leaves out these kinds of launch (qkv, attn, o, gu, down, norm, head): ablations
@@ -84,6 +86,8 @@ def main() raises:
     model.gemmh = getenv("QWEN3_GEMM") == "h"
     model.gemmq = getenv("QWEN3_GEMM") == "q"
     model.chunked = getenv("QWEN3_ATTN") != "qwen3k"
+    model.kv16 = getenv("QWEN3_KV16") != "0"
+    model.packed = getenv("QWEN3_PATTN") != "g4k"
     print("weights:", round(Float64(model.bytes) / 1e9, 3), "GB in", round((now_ms() - t_load) / 1e3, 1), "s;",
           model.L, "layers, hidden", model.D, ", context", model.CAP)
     var P = len(prompt)

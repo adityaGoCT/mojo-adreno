@@ -445,11 +445,14 @@ def gated_norm(o: F32, mix: F32, w: F32, y: F32, stride: Int32, zoff: Int32):
 # A row of the fused projection: q (16 x 256) | k (4 x 256) | v (4 x 256) | gate (16 x 256), `stride` floats.
 
 
-def qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, p0: Int32, stride: Int32):
+def qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, kh: F16, vh: F16, qp: F32, p0: Int32,
+                 stride: Int32, rows: Int32):
     """Head block_idx.x (16 q, 4 k, 4 v) of row t = block_idx.y, position p = p0 + t: a q head gets its RMS norm (wq,
     the stored 1 + w), RoPE on its first 64 dimensions and the scale 1 / 16, in place; a k head its norm and RoPE into
-    K cache row p; a v head goes into V cache row p as it is (a cache row: 4 x 256). Lane d holds dimensions d, d + 64,
-    d + 128, d + 192; RoPE rotates halves of the first 64 (pairs j, j + 32), the table row of p holds cos | sin of 32."""
+    K cache row p; a v head goes into V cache row p as it is (a cache row: 4 x 256). K and V also go to the fp16 cache
+    kh, vh (decode's attn_part16 reads that one). Lane d holds dimensions d, d + 64, d + 128, d + 192; RoPE rotates
+    halves of the first 64 (pairs j, j + 32), the table row of p holds cos | sin of 32. rows > 0 (the prompt): q also
+    goes to qp as llama/kernels/lg.mojo's p_scores_packed A tiles, [head][rows / 64][256 / 8][64][8]."""
     var sh = stack_allocation[64, Float32, address_space=AddressSpace.SHARED]()
     var hh = Int(block_idx.x)
     var t = Int(block_idx.y)
@@ -459,7 +462,9 @@ def qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, p0: I
     var x = SIMD[DType.float32, 4](0)
     if hh >= H + KVH:
         comptime for e in range(4):
-            vc[p * KVH * HD + (hh - H - KVH) * HD + d + 64 * e] = row[H * HD + KVH * HD + (hh - H - KVH) * HD + d + 64 * e]
+            var v = row[H * HD + KVH * HD + (hh - H - KVH) * HD + d + 64 * e]
+            vc[p * KVH * HD + (hh - H - KVH) * HD + d + 64 * e] = v
+            vh[p * KVH * HD + (hh - H - KVH) * HD + d + 64 * e] = v.cast[DType.float16]()
         return
     var base = hh * HD if hh < H else H * HD + (hh - H) * HD
     comptime for e in range(4):
@@ -479,9 +484,15 @@ def qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, p0: I
     if hh < H:
         comptime for e in range(4):
             row[base + d + 64 * e] = x[e] * ASCALE
+        if rows > 0:
+            var tile = (hh * (Int(rows) // 64) + t // 64) * (HD // 8)
+            comptime for e in range(4):
+                var i = d + 64 * e
+                qp[((tile + i // 8) * 64 + t % 64) * 8 + i % 8] = x[e] * ASCALE
     else:
         comptime for e in range(4):
             kc[p * KVH * HD + (hh - H) * HD + d + 64 * e] = x[e]
+            kh[p * KVH * HD + (hh - H) * HD + d + 64 * e] = x[e].cast[DType.float16]()
 
 
 comptime CH = 32  # positions a decode-attention chunk
@@ -492,6 +503,17 @@ def attn_part(qkv: F32, kc: F32, vc: F32, pv: F32, pm: F32, pos: Int32):
     min(32 c + 31, pos)); for each of its 4 query heads h = 4 g + j the chunk's highest score (pm[c, h]), its sum of
     exp(s - m) (pm[c, 16 + h]) and sum exp(s - m) V (pv[c, h, :]); q carries the scale. A K row is read by 16 lanes (16
     of its 256 floats each), four positions at a time; for the values lane d takes dimensions d + 64 e."""
+    _attn_part[DType.float32](qkv, kc, vc, pv, pm, pos)
+
+
+def attn_part16(qkv: F32, kh: F16, vh: F16, pv: F32, pm: F32, pos: Int32):
+    """attn_part over the fp16 cache: half the bytes."""
+    _attn_part[DType.float16](qkv, kh, vh, pv, pm, pos)
+
+
+@always_inline
+def _attn_part[KT: DType](qkv: F32, kc: UnsafePointer[Scalar[KT], MutAnyOrigin],
+                          vc: UnsafePointer[Scalar[KT], MutAnyOrigin], pv: F32, pm: F32, pos: Int32):
     var sq = stack_allocation[NQ * HD, Float32, address_space=AddressSpace.SHARED]()
     var ss = stack_allocation[NQ * CH, Float32, address_space=AddressSpace.SHARED]()
     var g = Int(block_idx.x)
@@ -510,8 +532,8 @@ def attn_part(qkv: F32, kc: F32, vc: F32, pv: F32, pm: F32, pos: Int32):
         var kb = SIMD[DType.float32, 8](0)
         if t < n:
             var kp = kc + ((t0 + t) * KVH * HD + g * HD + l * 16)
-            ka = kp.load[width=8]()
-            kb = kp.load[width=8](8)
+            ka = kp.load[width=8]().cast[DType.float32]()
+            kb = kp.load[width=8](8).cast[DType.float32]()
         var dd = SIMD[DType.float32, NQ](0)
         comptime for j in range(NQ):
             dd[j] = (sq.load[width=8](j * HD + l * 16) * ka + sq.load[width=8](j * HD + l * 16 + 8) * kb).reduce_add()
@@ -541,7 +563,7 @@ def attn_part(qkv: F32, kc: F32, vc: F32, pv: F32, pm: F32, pos: Int32):
     for t in range(n):
         var v4 = SIMD[DType.float32, 4](0)
         comptime for e in range(4):
-            v4[e] = vb[t * KVH * HD + 64 * e]
+            v4[e] = vb[t * KVH * HD + 64 * e].cast[DType.float32]()
         comptime for j in range(NQ):
             var p = ss[j * CH + t]
             tot[j] += p

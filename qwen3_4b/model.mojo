@@ -11,6 +11,7 @@ from std.time import perf_counter_ns
 from max.gpu.host import DeviceBuffer, DeviceContext, Dim
 
 import g4k
+import lg
 import lk
 import lkh
 import lk850
@@ -48,6 +49,9 @@ struct Qwen3(Movable):
     var floats: Dict[String, DeviceBuffer[DType.float32]]
     var bytes: Int
     var kc: List[DeviceBuffer[DType.float32]]
+    var kh: List[DeviceBuffer[DType.float16]]  # the cache in fp16 too (RoPE writes both): decode's attention reads it
+    var vh: List[DeviceBuffer[DType.float16]]
+    var kv16: Bool  # decode attention over kh, vh (QWEN3_KV16=0: over kc, vc)
     var vc: List[DeviceBuffer[DType.float32]]
     var rope: DeviceBuffer[DType.float32]
     var ids: DeviceBuffer[DType.int32]  # [CAP + PMAX]: the token at each position
@@ -62,7 +66,9 @@ struct Qwen3(Movable):
     var pv: DeviceBuffer[DType.float32]  # decode, in chunks of 64 positions: [chunks, 32 heads, 128] (q4bk.attn_part)
     var pm: DeviceBuffer[DType.float32]  # [chunks, 64]: each head's highest score, then its sum of exp
     var chunked: Bool  # decode attention in chunks of positions (q4bk); QWEN3_ATTN=qwen3k: qwen3k's two kernels
-    var pscores: DeviceBuffer[DType.float32]  # prefill: [PMAX rows, 32 heads, CAP + PAD] (g4k)
+    var pscores: DeviceBuffer[DType.float32]  # prefill: [PMAX rows, 32 heads, CAP + PAD] (g4k; lg: [heads, rows, ...])
+    var qp: DeviceBuffer[DType.float32]  # prefill: q as lg.p_scores_packed's A tiles
+    var packed: Bool  # prefill attention with lg's packed kernels (QWEN3_PATTN=g4k: gemma4's)
     var logits: DeviceBuffer[DType.float32]
     var dump: String  # prefill: append each layer's residual stream rows (fp32) to this file (stage checks)
     var prof: Bool  # step(): wait after each launch and add its time to times[kind] (QWEN3_PROFILE)
@@ -112,6 +118,12 @@ struct Qwen3(Movable):
         for _ in range(self.L):
             self.kc.append(ctx.enqueue_create_buffer[DType.float32]((self.CAP + PAD) * row))
             self.vc.append(ctx.enqueue_create_buffer[DType.float32]((self.CAP + PAD) * row))
+        self.kh = List[DeviceBuffer[DType.float16]]()
+        self.vh = List[DeviceBuffer[DType.float16]]()
+        for _ in range(self.L):
+            self.kh.append(ctx.enqueue_create_buffer[DType.float16]((self.CAP + PAD) * row))
+            self.vh.append(ctx.enqueue_create_buffer[DType.float16]((self.CAP + PAD) * row))
+        self.kv16 = True
         self.rope = ctx.enqueue_create_buffer[DType.float32](rope_rows * HD)
         self.ids = ctx.enqueue_create_buffer[DType.int32](self.CAP + PMAX)
         self.x = ctx.enqueue_create_buffer[DType.float32](PMAX * D)
@@ -126,6 +138,8 @@ struct Qwen3(Movable):
         self.pm = ctx.enqueue_create_buffer[DType.float32](groups(self.CAP, q4bk.CH) * 2 * self.H)
         self.chunked = True
         self.pscores = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * (self.CAP + PAD))
+        self.qp = ctx.enqueue_create_buffer[DType.float32](PMAX * self.H * HD)
+        self.packed = True
         self.logits = ctx.enqueue_create_buffer[DType.float32](self.V)
         self.dump = ""
         self.prof = False
@@ -148,6 +162,8 @@ struct Qwen3(Movable):
         for l in range(self.L):
             self.kc[l].enqueue_fill(0)
             self.vc[l].enqueue_fill(0)
+            self.kh[l].enqueue_fill(0)
+            self.vh[l].enqueue_fill(0)
         self.ids.enqueue_fill(0)
         self.xn.enqueue_fill(0)
         self.att.enqueue_fill(0)
@@ -332,12 +348,16 @@ struct Qwen3(Movable):
         """One token's attention in layer l: q/k norms, RoPE, the K/V cache rows, then softmax(q K^T / sqrt(128)) V."""
         var ctx = self.ctx
         var n = "l" + String(l) + "."
-        ctx.enqueue_function[qwen3k.qk_norm_rope](self.mix, self.floats[n + "q_norm"], self.floats[n + "k_norm"],
-                                                  self.rope, self.kc[l], self.vc[l], Int32(pos),
-                                                  grid_dim=self.H + 2 * self.KVH, block_dim=64)
-        if self.chunked:
+        ctx.enqueue_function[q4bk.qk_norm_rope_h](self.mix, self.floats[n + "q_norm"], self.floats[n + "k_norm"],
+                                                  self.rope, self.kc[l], self.vc[l], self.kh[l], self.vh[l],
+                                                  Int32(pos), grid_dim=self.H + 2 * self.KVH, block_dim=64)
+        if self.chunked and self.kv16:
+            ctx.enqueue_function[q4bk.attn_part16](self.mix, self.kh[l], self.vh[l], self.pv, self.pm, Int32(pos),
+                                                   grid_dim=Dim(self.KVH, groups(pos + 1, q4bk.CH)), block_dim=64)
+        elif self.chunked:
             ctx.enqueue_function[q4bk.attn_part](self.mix, self.kc[l], self.vc[l], self.pv, self.pm, Int32(pos),
                                                  grid_dim=Dim(self.KVH, groups(pos + 1, q4bk.CH)), block_dim=64)
+        if self.chunked:
             ctx.enqueue_function[q4bk.attn_combine](self.pv, self.pm, self.att, Int32(pos), grid_dim=self.H,
                                                     block_dim=64)
             return
@@ -382,20 +402,36 @@ struct Qwen3(Movable):
             var n = "l" + String(l) + "."
             self.gemm(n + "qkv", self.xn, self.mix, self.QKV, D, Rr)
             self.tick("p: q/k/v")
-            ctx.enqueue_function[q4bk.p_qk_norm_rope](self.mix, self.floats[n + "q_norm"], self.floats[n + "k_norm"],
-                                                      self.rope, self.kc[l], self.vc[l], Int32(p0),
-                                                      grid_dim=Dim(H + 2 * KVH, count), block_dim=64)
-            self.tick("p: q/k norm, RoPE")
-            # on the matrix units: Q K^T per 64 rows and 64 keys, the softmax of each row, then P V; q carries the scale
             var nq = Int32(H // KVH)
-            ctx.enqueue_function[g4k.p_scores_mma[HD]](self.mix, self.kc[l], self.pscores, Int32(p0), Int32(0), nq,
-                                                       Int32(KVH), Int32(self.QKV), Int32(H), Int32(kcap),
-                                                       grid_dim=Dim(Rr // 64, H), block_dim=64)
-            ctx.enqueue_function[g4k.p_softmax](self.pscores, Int32(p0), c, Int32(0), Int32(H), Int32(kcap),
-                                                grid_dim=Dim(H, Rr), block_dim=64)
-            ctx.enqueue_function[g4k.p_values_mma[HD]](self.pscores, self.vc[l], self.att, Int32(p0), Int32(0), nq,
-                                                       Int32(KVH), Int32(H), Int32(kcap),
-                                                       grid_dim=Dim(Rr // 64, H * (HD // 64)), block_dim=64)
+            if self.packed:  # lg's: a 64 x 64 score tile a workgroup, scores [head][row][key], q as packed A tiles
+                ctx.enqueue_function[q4bk.p_qk_norm_rope_pack](
+                    self.mix, self.floats[n + "q_norm"], self.floats[n + "k_norm"], self.rope, self.kc[l], self.vc[l],
+                    self.kh[l], self.vh[l], self.qp, Int32(p0), Int32(Rr), grid_dim=Dim(H + 2 * KVH, count),
+                    block_dim=64)
+                self.tick("p: q/k norm, RoPE")
+                ctx.enqueue_function[lg.p_scores_packed[HD]](self.qp, self.kc[l], self.pscores, nq, Int32(KVH),
+                                                             Int32(Rr), Int32(kcap), Int32(p0),
+                                                             grid_dim=Dim(Rr // 64, H, (p0 + Rr) // 64), block_dim=64)
+                ctx.enqueue_function[lg.p_softmax](self.pscores, c, Int32(Rr), Int32(kcap), Int32(p0),
+                                                   grid_dim=Dim(H, Rr), block_dim=64)
+                ctx.enqueue_function[lg.p_values[HD]](self.pscores, self.vc[l], self.att, nq, Int32(KVH), Int32(H),
+                                                      Int32(Rr), Int32(kcap), Int32(p0),
+                                                      grid_dim=Dim(Rr // 64, H * (HD // 64)), block_dim=64)
+            else:  # gemma4's: a row block's every key block in a workgroup, scores [row][head][key]
+                ctx.enqueue_function[q4bk.p_qk_norm_rope](self.mix, self.floats[n + "q_norm"],
+                                                          self.floats[n + "k_norm"], self.rope, self.kc[l], self.vc[l],
+                                                          self.kh[l], self.vh[l], Int32(p0),
+                                                          grid_dim=Dim(H + 2 * KVH, count), block_dim=64)
+                self.tick("p: q/k norm, RoPE")
+                # on the matrix units: Q K^T per 64 rows and 64 keys, each row's softmax, then P V; q carries the scale
+                ctx.enqueue_function[g4k.p_scores_mma[HD]](self.mix, self.kc[l], self.pscores, Int32(p0), Int32(0), nq,
+                                                           Int32(KVH), Int32(self.QKV), Int32(H), Int32(kcap),
+                                                           grid_dim=Dim(Rr // 64, H), block_dim=64)
+                ctx.enqueue_function[g4k.p_softmax](self.pscores, Int32(p0), c, Int32(0), Int32(H), Int32(kcap),
+                                                    grid_dim=Dim(H, Rr), block_dim=64)
+                ctx.enqueue_function[g4k.p_values_mma[HD]](self.pscores, self.vc[l], self.att, Int32(p0), Int32(0),
+                                                           nq, Int32(KVH), Int32(H), Int32(kcap),
+                                                           grid_dim=Dim(Rr // 64, H * (HD // 64)), block_dim=64)
             self.tick("p: attention")
             self.gemm(n + "o", self.att, self.tmp, D, H * HD, Rr)
             self.tick("p: o")

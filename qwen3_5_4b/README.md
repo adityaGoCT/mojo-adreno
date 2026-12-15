@@ -39,6 +39,36 @@ untimed run of the prompt), each run after the battery cooled to 30 °C.
   gate/up and down products take 1.1 s of the 1.96 s. The delta rule's recurrence takes 80 ms (24 layers × 410 rows
   in turn), the full attention 42 ms.
 
+## A 4,096-token prompt
+
+On a QDC SM8850 QRD (Adreno 840, Android 16), the prompt is `prompts/long4k.txt` in the chat template, thinking on:
+the start of `../BLOG-COOPMAT.md`, then "Summarize the text above in three sentences.", 4,096 tokens. The model then
+generates 48 greedy tokens. Each run starts after the GPU cools to 45 °C, with no warm-up run; three runs each. Decode
+is the program's mean over the 47 steps after the first token. llama.cpp is b8e1f3f (Qualcomm's OpenCL branch) on the same GGUF:
+`llama-bench -p 4096` and `-n 64 -d 4096`, with and without Qualcomm's OpenCL kernel library ("lib"), whose licence
+allows benchmarking.
+
+| Qwen3.5-4B, 4,096 tokens, QDC QRD | Prompt | Decode |
+|---|---|---|
+| Mojo before | 13.1 s | 49.9 ms (20.0 tokens/s) |
+| **Mojo** (`QWEN35_GEMM=q QWEN35_CTX=4224`) | **10.27 s (399 tokens/s)** | **47.9 ms (20.9 tokens/s)** |
+| llama.cpp (no lib, fa 1 / lib, fa 1 / lib, fa 0) | 12.2 / 8.9 / 9.7 s (336 / 461 / 422 tokens/s) | 18.3 / 18.4 / 18.4 tokens/s (54.5 ms) |
+
+The token pick on the GPU and a decode attention split over chunks of positions were already in place, and the
+2,560-wide rows already use all 64 lanes of a workgroup. Two changes:
+- **An fp16 copy of the K/V cache.** `qk_norm_rope` writes both, and decode's `attn_part16` reads half the bytes:
+  8 layers × 4 heads × 256, K and V, is 64 KB a position in fp32, 268 MB a token at 4K. The fp16 copy takes decode
+  from 49.8 ms to 47.9. `QWEN35_KV16=0` reads the fp32 cache.
+- **The prompt's full attention on `../llama/kernels/lg.mojo`'s kernels** (`p_scores_packed`, `p_softmax`,
+  `p_values`: one 64 × 64 score tile a workgroup, scores [head][row][key]). `qk_norm_rope` also writes q as their
+  A tiles. The 8 layers' attention went from 4.3 to 1.9 s (`QWEN35_PROFILE=prefill`). `QWEN35_PATTN=g4k` runs
+  gemma4's kernels.
+
+Checks: the logits are bit-identical with either prompt attention. With the fp16 cache, the same 48 tokens, KL ≤
+1.4e-7 against the fp32 cache. The answer starts "Thinking Process: 1. **Analyze the Request:** Input: A blog post
+titled "Mojo on Adreno, Part 4…". Where the prompt goes (profiled, which adds about 2 s): gate/up 2.9 s, down 2.1,
+q|k|v|z 1.5, out_proj 1.1, full attention 1.9, the delta rule 0.9.
+
 ## Against Pipette (Liquid AI's on-device benchmark)
 
 `../lfm2/pipette.py gpu --model qwen3.5-4b` runs Pipette's protocol (see `../lfm2/README.md`): a 1,024-token prompt

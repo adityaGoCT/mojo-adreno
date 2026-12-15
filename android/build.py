@@ -275,7 +275,7 @@ def qwen3_4b():
     out.mkdir(parents=True, exist_ok=True)
     mojo_object(ROOT / "qwen3_4b/qwen3_4b.mojo", out / "qwen3_4b.o",
                 includes=[ROOT / "qwen3_4b", ROOT / "qwen3_4b/kernels", ROOT / "lfm2/kernels", ROOT / "qwen3/kernels",
-                          ROOT / "gemma4/kernels"])
+                          ROOT / "gemma4/kernels", ROOT / "llama/kernels"])
     link(out, "qwen3_4b", [out / "qwen3_4b.o"])
     sh(NDK_BIN / "aarch64-linux-android33-clang", "-O2", "-ffp-contract=off", "-o", out / "qwen3_4b_convert",
        ROOT / "qwen3_4b/convert.c")
@@ -289,7 +289,8 @@ def qwen3_5_4b():
     out.mkdir(parents=True, exist_ok=True)
     mojo_object(ROOT / "qwen3_5_4b/qwen3_5_4b.mojo", out / "qwen3_5_4b.o",
                 includes=[ROOT / "qwen3_5_4b", ROOT / "qwen3_5_4b/kernels", ROOT / "lfm2/kernels",
-                          ROOT / "qwen3_4b/kernels", ROOT / "qwen3/kernels", ROOT / "gemma4/kernels"])
+                          ROOT / "qwen3_4b/kernels", ROOT / "qwen3/kernels", ROOT / "gemma4/kernels",
+                          ROOT / "llama/kernels"])
     link(out, "qwen3_5_4b", [out / "qwen3_5_4b.o"])
     sh(NDK_BIN / "aarch64-linux-android33-clang", "-O2", "-ffp-contract=off", "-o", out / "qwen3_5_4b_convert",
        ROOT / "qwen3_5_4b/convert.c")
