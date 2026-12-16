@@ -1,0 +1,48 @@
+<section id="worklog" class="worklog">
+<p class="eyebrow">THE GEMM WORKLOG · FP16, 4096³ · ADRENO 850</p>
+<h2>Fifteen kernels, one GEMM: 0.028 → 16.7 TFLOP/s</h2>
+<p class="sub">Each step changes one thing; every kernel is checked against a reference and timed on the phone.</p>
+<div class="wl-main">
+<div class="wl-chart" aria-label="TFLOP/s of each worklog kernel, median of three cooled runs">
+<div class="wl-line alu"></div>
+<div class="wl-line mx"></div>
+<p class="wl-linelab alu">ALU peak 8.36</p>
+<p class="wl-linelab mx">matrix peak 17.5</p>
+<div class="wl-legend"><div class="wl-key"></div><p>ALUs, 1–9</p><div class="wl-key mx"></div><p>matrix units, 10–15</p></div>
+<div class="wl-row"><p class="wl-lab">1 · naive</p><div class="wl-track"><div class="wl-fill" style="width:4px"></div><p class="wl-val">0.028</p></div></div>
+<div class="wl-row"><p class="wl-lab">2 · coalesced</p><div class="wl-track"><div class="wl-fill" style="width:7px"></div><p class="wl-val">0.197</p></div></div>
+<div class="wl-row"><p class="wl-lab">3 · inputs readonly</p><div class="wl-track"><div class="wl-fill" style="width:7px"></div><p class="wl-val">0.197</p></div></div>
+<div class="wl-row"><p class="wl-lab">4 · shared-memory tiles</p><div class="wl-track"><div class="wl-fill" style="width:9px"></div><p class="wl-val">0.261</p></div></div>
+<div class="wl-row"><p class="wl-lab">5 · 1D register tiles</p><div class="wl-track"><div class="wl-fill" style="width:13px"></div><p class="wl-val">0.375</p></div></div>
+<div class="wl-row"><p class="wl-lab">6 · 2D register tiles</p><div class="wl-track"><div class="wl-fill" style="width:47px"></div><p class="wl-val">1.33</p></div></div>
+<div class="wl-row"><p class="wl-lab">7 · 128-bit loads</p><div class="wl-track"><div class="wl-fill" style="width:117px"></div><p class="wl-val">3.28</p></div></div>
+<div class="wl-row"><p class="wl-lab">8 · fp16 arithmetic</p><div class="wl-track"><div class="wl-fill" style="width:157px"></div><p class="wl-val">4.42</p></div></div>
+<div class="wl-row"><p class="wl-lab">9 · tile-size sweep</p><div class="wl-track"><div class="wl-fill" style="width:157px"></div><p class="wl-val">4.40</p></div></div>
+<div class="wl-row mx first-mx"><p class="wl-lab">10 · matrix units</p><div class="wl-track"><div class="wl-fill" style="width:36px"></div><p class="wl-val">1.00</p></div></div>
+<div class="wl-row mx"><p class="wl-lab">11 · A stored K-major</p><div class="wl-track"><div class="wl-fill" style="width:135px"></div><p class="wl-val">3.79</p></div></div>
+<div class="wl-row mx"><p class="wl-lab">12 · packed panels</p><div class="wl-track"><div class="wl-fill" style="width:369px"><p class="wl-in">10.4</p></div></div></div>
+<div class="wl-row mx"><p class="wl-lab">13 · 64×64 tile per subgroup</p><div class="wl-track"><div class="wl-fill" style="width:525px"><p class="wl-in">14.8</p></div></div></div>
+<div class="wl-row mx"><p class="wl-lab">14 · subgroups per workgroup</p><div class="wl-track"><div class="wl-fill" style="width:578px"><p class="wl-in">16.3</p></div></div></div>
+<div class="wl-row mx"><p class="wl-lab">15 · K contiguous in tiles</p><div class="wl-track"><div class="wl-fill" style="width:595px"><p class="wl-in">16.7</p></div></div></div>
+</div>
+<div class="wl-side">
+<div class="wl-note">
+<p class="wl-big">7x</p>
+<p>Kernel 2 changes one index: 64 lanes now read one contiguous row.</p>
+</div>
+<div class="wl-note">
+<p class="wl-big">53%</p>
+<p>The ALU path stops at 4.4 of its 8.36 TFLOP/s fp16 peak.</p>
+</div>
+<div class="wl-note mx">
+<p class="wl-big">1.0 → 16.7</p>
+<p>The matrix arithmetic never changes; data layout alone gives the 17x.</p>
+</div>
+<div class="wl-note peak">
+<p class="wl-big">96%</p>
+<p>of the 17.5 TFLOP/s matrix peak, as fast as AdrenoBLAS’s own kernel.</p>
+</div>
+</div>
+</div>
+<aside>The 15-kernel worklog (BLOG-GEMM-WORKLOG.md and gemm_worklog/ in the mojo-adreno repo). One fp16 GEMM, M = N = K = 4096, fp16 in and out, on a Qualcomm Device Cloud SM8975 reference phone (Adreno 850, stock Vulkan driver). Each bar is the median of three interleaved rounds, each kernel started with the GPU below 45 °C and no thermal cap; every kernel's output was checked against a double-precision reference first (1,024 sampled outputs). Kernels 1 to 9 run on the shader ALUs: naive, coalesced, readonly inputs (compiles to the same code: the driver already reads A and B through the texture path), shared-memory tiles, 1D and 2D register tiles, 128-bit loads, fp16 arithmetic, and a 15-point tile-size sweep that found nothing better than kernel 8. Kernels 10 to 15 use the matrix units through VK_KHR_cooperative_matrix: the first straightforward version is slower than the best ALU kernel; then A stored K-major, packed panels, one 64x64 tile per subgroup, 4x2 subgroups per workgroup, and tiles with K contiguous inside (driver statistics: 8 texture reads per step down to 2). The naive kernel takes 5 s per GEMM and had to be submitted in 8 slices: Android's GPU watchdog loses the device when one submission runs longer than a couple of seconds. The final kernel matches AdrenoBLAS's own generated kernel for this shape (16.77 TFLOP/s in the same harness). Peaks from microbenchmarks: 8.36 TFLOP/s fp16 on the ALUs, 17.5 on the matrix units.</aside>
+</section>

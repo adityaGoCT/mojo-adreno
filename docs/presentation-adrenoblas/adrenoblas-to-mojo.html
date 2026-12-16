@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdrenoBLAS: agent-built GEMMs to faster LLMs</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300..700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap">
+<style>
+html, body { margin: 0; height: 100%; background: #16213A; }
+section { position: absolute; left: 0; top: 0; width: 1920px; height: 1080px; box-sizing: border-box;
+  overflow: hidden; transform-origin: 0 0; }
+section:not(.current) { display: none !important; }
+#bar { position: fixed; right: 16px; bottom: 12px; font: 14px system-ui, sans-serif; color: #A9B8CC; }
+#notes { position: fixed; left: 0; right: 0; bottom: 0; max-height: 40%; overflow: auto; display: none;
+  background: rgba(22,33,58,.96); color: #E8ECF3; font: 18px/1.5 system-ui, sans-serif; padding: 18px 28px 40px; }
+@media print {
+  @page { size: 1920px 1080px; margin: 0; }
+  html, body { height: auto; background: none; }
+  section, section:not(.current) { display: flex !important; position: relative; transform: none !important;
+    break-after: page; }
+  section * { animation: none !important; }
+  #bar, #notes { display: none !important; }
+}
+:root {
+  --bg: #F4F2EC;
+  --card: #FCFBF8;
+  --ink: #16213A;
+  --body: #3B4659;
+  --line: #DCD7CB;
+  --orange: #B4501F;
+  --blue: #2A5FA6;
+  --dark: #16213A;
+  --dark-body: #D5DCE8;
+  --dark-accent: #F2A46C;
+  --dark-line: #34415E;
+  --track: #E9E5DA;
+}
+
+section {
+  background: var(--bg);
+  font-family: 'Inter', Arial, sans-serif;
+  color: var(--body);
+}
+
+.onepager {
+  padding: 44px 96px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.onepager p, .onepager li { font-size: 24px; line-height: 1.3; margin: 0; }
+
+.eyebrow { font-weight: 600; letter-spacing: 0.08em; color: var(--orange); }
+.onepager h1 {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 54px;
+  line-height: 1.05;
+  color: var(--ink);
+  margin: 4px 0 0;
+}
+.onepager .sub { font-size: 28px; margin-top: 8px; }
+
+.step { font-weight: 600; color: var(--ink); }
+.onepager h3 {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 30px;
+  line-height: 1.1;
+  color: var(--ink);
+  margin: 0;
+}
+
+/* 1: the journey */
+.journey { display: flex; flex-direction: column; gap: 10px; }
+.stages { display: grid; grid-template-columns: repeat(6, 1fr); gap: 14px; }
+.stage {
+  background: var(--card);
+  border: 2px solid var(--line);
+  border-top: 8px solid var(--ink);
+  border-radius: 12px;
+  padding: 12px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.stage.mx { border-top-color: var(--orange); }
+.stage .name { font-weight: 600; color: var(--ink); }
+.stage .num {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 40px;
+  line-height: 1.1;
+  color: var(--ink);
+}
+.stage.mx .num { color: var(--orange); }
+.stage .unit { font-family: 'Inter', Arial, sans-serif; font-weight: 600; font-size: 24px; color: var(--body); }
+.stage.peak { background: var(--dark); border-color: var(--dark); border-top-color: var(--dark-accent); }
+.stage.peak .name { color: #FBFAF6; }
+.stage.peak .num { color: var(--dark-accent); }
+.stage.peak .unit, .stage.peak .desc { color: var(--dark-body); }
+
+/* 2-4: three cards */
+.lower { display: grid; grid-template-columns: 1fr 1.25fr 1fr; gap: 20px; flex: 1; }
+.card {
+  background: var(--card);
+  border: 2px solid var(--line);
+  border-top: 8px solid var(--orange);
+  border-radius: 14px;
+  padding: 16px 24px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.card .step { color: var(--orange); }
+.card.mojo { border-top-color: var(--blue); }
+.card.mojo .step { color: var(--blue); }
+.card h3 + ul { margin-top: 0; }
+.card .sp { margin-top: 6px; }
+
+.onepager ul { margin: 0; padding-left: 26px; display: flex; flex-direction: column; gap: 5px; }
+.card li::marker { color: var(--orange); }
+.card.mojo li::marker { color: var(--blue); }
+
+/* the Mojo step chart */
+.chart { display: flex; flex-direction: column; gap: 9px; margin: 4px 0 6px; }
+.bar { display: flex; align-items: center; gap: 14px; }
+.bar .lab { width: 236px; flex: none; color: var(--ink); }
+.bar .track { width: 250px; flex: none; height: 26px; background: var(--track); border-radius: 6px; }
+.bar .fill { height: 26px; background: var(--blue); border-radius: 6px; }
+.bar.first .fill { background: #9AA6BA; }
+.bar.ref .fill { background: var(--ink); }
+.bar .val { font-weight: 600; color: var(--ink); white-space: nowrap; flex: none; }
+.bar.ref .lab, .bar.ref .val { color: var(--body); }
+
+/* 4: next (dark) */
+.card.next { background: var(--dark); border-color: var(--dark); border-top-color: var(--dark-accent); }
+.card.next .step { color: var(--dark-accent); }
+.card.next .hero {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 44px;
+  line-height: 1.05;
+  color: var(--dark-accent);
+}
+.card.next .tag { font-weight: 600; color: #FBFAF6; }
+.card.next li { color: var(--dark-body); }
+.card.next li::marker { color: var(--dark-accent); }
+
+.footer {
+  position: absolute;
+  left: 96px;
+  bottom: 36px;
+  width: 1728px;
+  color: #5C6678;
+}
+.onepager .footer { font-size: 24px; }
+
+.stage, .card { animation: rise 0.45s ease-out both; }
+.stage:nth-child(2) { animation-delay: 0.08s; }
+.stage:nth-child(3) { animation-delay: 0.16s; }
+.stage:nth-child(4) { animation-delay: 0.24s; }
+.stage:nth-child(5) { animation-delay: 0.32s; }
+.stage:nth-child(6) { animation-delay: 0.4s; }
+.lower .card:nth-child(1) { animation-delay: 0.5s; }
+.lower .card:nth-child(2) { animation-delay: 0.6s; }
+.lower .card:nth-child(3) { animation-delay: 0.7s; }
+@keyframes rise { from { opacity: 0; transform: translateY(12px); } }
+
+/* slide 2: the 15-kernel GEMM worklog */
+.worklog { padding: 64px 96px 64px; display: flex; flex-direction: column; gap: 12px; }
+.worklog p { font-size: 24px; line-height: 1.3; margin: 0; }
+.worklog h2 {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 54px;
+  line-height: 1.05;
+  color: var(--ink);
+  margin: 4px 0 0;
+}
+.worklog .sub { font-size: 28px; }
+.wl-main { display: flex; gap: 56px; margin-top: 18px; }
+.wl-chart { position: relative; width: 1144px; flex: none; padding-top: 44px; display: flex; flex-direction: column; gap: 8px; }
+.wl-line { position: absolute; top: 40px; bottom: 0; width: 0; border-left: 3px dashed #77766F; }
+.wl-line.alu { left: 691px; }
+.wl-line.mx { left: 1016px; }
+.wl-linelab { position: absolute; top: 0; color: var(--body); text-align: right; white-space: nowrap; }
+.wl-linelab.alu { left: 491px; width: 190px; }
+.wl-linelab.mx { left: 796px; width: 210px; }
+.wl-legend { position: absolute; top: 0; left: 0; width: 480px; display: flex; align-items: center; gap: 10px; }
+.wl-key { width: 18px; height: 18px; flex: none; border-radius: 4px; background: var(--blue); }
+.wl-key.mx { background: var(--orange); margin-left: 14px; }
+.wl-legend p { color: var(--body); }
+.wl-row { display: flex; align-items: center; gap: 14px; }
+.wl-row.first-mx { margin-top: 12px; }
+.wl-lab { width: 380px; flex: none; color: var(--ink); }
+.wl-track { width: 640px; flex: none; height: 30px; display: flex; align-items: center; gap: 10px; }
+.wl-track .wl-fill { flex: none; }
+.wl-fill { height: 30px; border-radius: 0 6px 6px 0; background: var(--blue); }
+.wl-row.mx .wl-fill { background: var(--orange); }
+.wl-val { font-weight: 600; color: var(--ink); white-space: nowrap; flex: none; }
+.worklog .wl-in { font-weight: 600; color: #FBFAF6; text-align: right; padding-right: 10px; line-height: 30px; white-space: nowrap; }
+.wl-side { flex: 1; display: flex; flex-direction: column; gap: 14px; }
+.wl-note {
+  background: var(--card);
+  border: 2px solid var(--line);
+  border-left: 8px solid var(--blue);
+  border-radius: 12px;
+  padding: 14px 22px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wl-note.mx { border-left-color: var(--orange); }
+.wl-note.peak { background: var(--dark); border-color: var(--dark); border-left-color: var(--dark-accent); }
+.worklog .wl-big {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 44px;
+  line-height: 1.1;
+  color: var(--blue);
+}
+.wl-note.mx .wl-big { color: var(--orange); }
+.wl-note.peak .wl-big { color: var(--dark-accent); }
+.wl-note.peak p { color: var(--dark-body); }
+.wl-row { animation: grow 0.4s ease-out both; }
+@keyframes grow { from { opacity: 0; transform: translateX(-10px); } }
+
+/* slide 3: Mojo vs Qualcomm's llama.cpp on the 850 */
+.compare { padding: 52px 96px 52px; display: flex; flex-direction: column; gap: 12px; }
+.compare p { font-size: 24px; line-height: 1.3; margin: 0; }
+.compare h2 {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 54px;
+  line-height: 1.05;
+  color: var(--ink);
+  margin: 4px 0 0;
+}
+.compare .sub { font-size: 28px; }
+.cmp-groups { display: flex; flex-direction: column; gap: 34px; margin-top: 28px; }
+.cmp-group { display: flex; flex-direction: column; gap: 8px; }
+.cmp-head { display: flex; align-items: baseline; gap: 20px; }
+.compare h3 {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 32px;
+  line-height: 1.1;
+  color: var(--ink);
+  margin: 0;
+}
+.compare .cmp-badge { font-weight: 600; font-size: 30px; color: var(--blue); }
+.cmp-row { display: flex; align-items: center; gap: 16px; }
+.cmp-lab { width: 470px; flex: none; color: var(--ink); }
+.cmp-track { width: 1000px; flex: none; height: 46px; display: flex; align-items: center; gap: 12px; }
+.cmp-fill { height: 46px; flex: none; border-radius: 0 8px 8px 0; background: #7D889C; }
+.cmp-row.mojo .cmp-fill { background: var(--blue); }
+.cmp-row.open .cmp-fill { background: #B9C1CF; }
+.cmp-row.mojo .cmp-lab { font-weight: 600; }
+.compare .cmp-val { font-weight: 600; color: var(--ink); white-space: nowrap; }
+.cmp-notes { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 20px; margin-top: 20px; }
+.cmp-note {
+  background: var(--card);
+  border: 2px solid var(--line);
+  border-top: 6px solid var(--ink);
+  border-radius: 12px;
+  padding: 14px 22px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cmp-note.q { border-top-color: var(--orange); }
+.compare .cmp-big {
+  font-family: 'Space Grotesk', Arial, sans-serif;
+  font-weight: 700;
+  font-size: 36px;
+  line-height: 1.1;
+  color: var(--ink);
+}
+.cmp-note.q .cmp-big { color: var(--orange); }
+.cmp-row { animation: grow 0.4s ease-out both; }
+
+</style>
+</head>
+<body>
+<section id="onepager" class="onepager">
+<div>
+<p class="eyebrow">ADRENO 850 GPU&nbsp;</p>
+<h1>Agents built AdrenoBLAS, then taught Mojo with it</h1>
+<p class="sub">AI agents designed, measured and verified every kernel on the phone, then carried the recipes into Mojo’s LLM kernels.</p>
+</div>
+<div class="journey">
+<p class="step">1 · How the agents worked: start naive (Simon Boehm’s CUDA worklog), then chase peak via layout, assembly and vector loads</p>
+<div class="stages">
+<div class="stage">
+<p class="name">Start naive</p>
+<p class="num">0.028 <span class="unit">TFLOP/s</span></p>
+<p class="desc">One thread per output, fp16 4096³</p>
+</div>
+<div class="stage">
+<p class="name">ALUs first</p>
+<p class="num">4.4</p>
+<p class="desc">Coalescing, tiling, fp16 math</p>
+</div>
+<div class="stage mx">
+<p class="name">Matrix units</p>
+<p class="num">1.0 <span class="unit">of 17.5</span></p>
+<p class="desc">Driver-advertised; first kernel: 6%</p>
+</div>
+<div class="stage mx">
+<p class="name">Read the assembly</p>
+<p class="num">16 → 4 <span class="unit">loads</span></p>
+<p class="desc">Scalar loads → 128-bit vector loads</p>
+</div>
+<div class="stage mx">
+<p class="name">Fix the layout</p>
+<p class="num">16.7</p>
+<p class="desc">K-major, panels, K-contiguous tiles</p>
+</div>
+<div class="stage peak">
+<p class="name">Peak</p>
+<p class="num">17.0</p>
+<p class="desc">97% of the matrix peak</p>
+</div>
+</div>
+</div>
+<div class="lower">
+<div class="card lib">
+<p class="step">2 · Experiments became a library</p>
+<h3>AdrenoBLAS</h3>
+<ul>
+<li>A kernel generator, an on-device tuner and a catalogue of the winners</li>
+<li>A cuBLAS-style C API; every kernel verified on the phone</li>
+</ul>
+<h3 class="sp">AdrenoBLASLt</h3>
+<ul>
+<li>Fused epilogues: QKV + RoPE, SwiGLU, residual + RMSNorm</li>
+<li>Flash attention: a Llama layer in 7 calls, within 5% of hand-written code</li>
+</ul>
+</div>
+<div class="card mojo">
+<p class="step">3 · The knowledge, carried into Mojo</p>
+<h3>Llama 3.2 3B prefill, 512 tokens</h3>
+<div class="chart" aria-label="Mojo prefill time by step, in milliseconds">
+<div class="bar first"><p class="lab">first Mojo kernels</p><div class="track"><div class="fill" style="width:250px"></div></div><p class="val">660 ms</p></div>
+<div class="bar"><p class="lab">+ the 850 tile layout</p><div class="track"><div class="fill" style="width:157px"></div></div><p class="val">414</p></div>
+<div class="bar"><p class="lab">+ flash attention</p><div class="track"><div class="fill" style="width:109px"></div></div><p class="val">289</p></div>
+<div class="bar"><p class="lab">+ fused epilogues</p><div class="track"><div class="fill" style="width:105px"></div></div><p class="val">276</p></div>
+<div class="bar"><p class="lab">+ int4 in registers</p><div class="track"><div class="fill" style="width:85px"></div></div><p class="val">224</p></div>
+<div class="bar"><p class="lab">+ QKV + RoPE fused</p><div class="track"><div class="fill" style="width:81px"></div></div><p class="val">213</p></div>
+<div class="bar"><p class="lab">today (Dec 16)</p><div class="track"><div class="fill" style="width:76px"></div></div><p class="val">200</p></div>
+</div>
+<ul>
+<li>The other 7 phone LLMs: 1.4–3.5x faster</li>
+<li><b>1.5–1.75x</b> Qualcomm’s newest llama.cpp</li>
+</ul>
+</div>
+<div class="card next">
+<p class="step">4 · What it can do next</p>
+<p class="hero">447 ms</p>
+<p class="tag">π0 action chunk on the 850’s GPU: vision 84 + prefix 230 + 10 action steps 133 ms</p>
+<ul class="sp">
+<li>VLAs are compute-bound, like prefill: big matrix products</li>
+<li>There the GPU beats the NPU: Llama 3B fp16 214 vs 300 ms</li>
+<li>Same AdrenoBLASLt calls: no NPU graph export or compile</li>
+<li>Standalone C runner today; Mojo port next</li>
+</ul>
+</div>
+</div>
+<p class="footer"></p>
+</section>
+<section id="worklog" class="worklog">
+<p class="eyebrow">THE GEMM WORKLOG · FP16, 4096³ · ADRENO 850</p>
+<h2>Fifteen kernels, one GEMM: 0.028 → 16.7 TFLOP/s</h2>
+<p class="sub">Each step changes one thing; every kernel is checked against a reference and timed on the phone.</p>
+<div class="wl-main">
+<div class="wl-chart" aria-label="TFLOP/s of each worklog kernel, median of three cooled runs">
+<div class="wl-line alu"></div>
+<div class="wl-line mx"></div>
+<p class="wl-linelab alu">ALU peak 8.36</p>
+<p class="wl-linelab mx">matrix peak 17.5</p>
+<div class="wl-legend"><div class="wl-key"></div><p>ALUs, 1–9</p><div class="wl-key mx"></div><p>matrix units, 10–15</p></div>
+<div class="wl-row"><p class="wl-lab">1 · naive</p><div class="wl-track"><div class="wl-fill" style="width:4px"></div><p class="wl-val">0.028</p></div></div>
+<div class="wl-row"><p class="wl-lab">2 · coalesced</p><div class="wl-track"><div class="wl-fill" style="width:7px"></div><p class="wl-val">0.197</p></div></div>
+<div class="wl-row"><p class="wl-lab">3 · inputs readonly</p><div class="wl-track"><div class="wl-fill" style="width:7px"></div><p class="wl-val">0.197</p></div></div>
+<div class="wl-row"><p class="wl-lab">4 · shared-memory tiles</p><div class="wl-track"><div class="wl-fill" style="width:9px"></div><p class="wl-val">0.261</p></div></div>
+<div class="wl-row"><p class="wl-lab">5 · 1D register tiles</p><div class="wl-track"><div class="wl-fill" style="width:13px"></div><p class="wl-val">0.375</p></div></div>
+<div class="wl-row"><p class="wl-lab">6 · 2D register tiles</p><div class="wl-track"><div class="wl-fill" style="width:47px"></div><p class="wl-val">1.33</p></div></div>
+<div class="wl-row"><p class="wl-lab">7 · 128-bit loads</p><div class="wl-track"><div class="wl-fill" style="width:117px"></div><p class="wl-val">3.28</p></div></div>
+<div class="wl-row"><p class="wl-lab">8 · fp16 arithmetic</p><div class="wl-track"><div class="wl-fill" style="width:157px"></div><p class="wl-val">4.42</p></div></div>
+<div class="wl-row"><p class="wl-lab">9 · tile-size sweep</p><div class="wl-track"><div class="wl-fill" style="width:157px"></div><p class="wl-val">4.40</p></div></div>
+<div class="wl-row mx first-mx"><p class="wl-lab">10 · matrix units</p><div class="wl-track"><div class="wl-fill" style="width:36px"></div><p class="wl-val">1.00</p></div></div>
+<div class="wl-row mx"><p class="wl-lab">11 · A stored K-major</p><div class="wl-track"><div class="wl-fill" style="width:135px"></div><p class="wl-val">3.79</p></div></div>
+<div class="wl-row mx"><p class="wl-lab">12 · packed panels</p><div class="wl-track"><div class="wl-fill" style="width:369px"><p class="wl-in">10.4</p></div></div></div>
+<div class="wl-row mx"><p class="wl-lab">13 · 64×64 tile per subgroup</p><div class="wl-track"><div class="wl-fill" style="width:525px"><p class="wl-in">14.8</p></div></div></div>
+<div class="wl-row mx"><p class="wl-lab">14 · subgroups per workgroup</p><div class="wl-track"><div class="wl-fill" style="width:578px"><p class="wl-in">16.3</p></div></div></div>
+<div class="wl-row mx"><p class="wl-lab">15 · K contiguous in tiles</p><div class="wl-track"><div class="wl-fill" style="width:595px"><p class="wl-in">16.7</p></div></div></div>
+</div>
+<div class="wl-side">
+<div class="wl-note">
+<p class="wl-big">7x</p>
+<p>Kernel 2 changes one index: 64 lanes now read one contiguous row.</p>
+</div>
+<div class="wl-note">
+<p class="wl-big">53%</p>
+<p>The ALU path stops at 4.4 of its 8.36 TFLOP/s fp16 peak.</p>
+</div>
+<div class="wl-note mx">
+<p class="wl-big">1.0 → 16.7</p>
+<p>The matrix arithmetic never changes; data layout alone gives the 17x.</p>
+</div>
+<div class="wl-note peak">
+<p class="wl-big">96%</p>
+<p>of the 17.5 TFLOP/s matrix peak, as fast as AdrenoBLAS’s own kernel.</p>
+</div>
+</div>
+</div>
+</section>
+<section id="compare" class="compare">
+<p class="eyebrow">ADRENO 850 · 4-BIT WEIGHTS · PREFILL TOKENS/S, HIGHER IS BETTER</p>
+<h2>Mojo vs Qualcomm’s own llama.cpp, on the same phone</h2>
+<p class="sub">Qualcomm’s newest llama.cpp branch (Dec 15, matrix-unit GEMM and flash attention), with and without its kernel library.</p>
+<div class="cmp-groups" aria-label="Prefill tokens per second: Llama 3.2 3B at 4,096 tokens, Gemma 4 E2B at 4,096 tokens, Llama 3.2 3B at 512 tokens">
+<div class="cmp-group">
+<div class="cmp-head"><h3>Llama 3.2 3B · 4,096-token prompt</h3><p class="cmp-badge">Mojo 1.49x faster</p></div>
+<div class="cmp-row mojo"><p class="cmp-lab">Mojo (AdrenoBLAS recipes)</p><div class="cmp-track"><div class="cmp-fill" style="width:451px"></div><p class="cmp-val">1,581</p></div></div>
+<div class="cmp-row"><p class="cmp-lab">Qualcomm llama.cpp + kernel library</p><div class="cmp-track"><div class="cmp-fill" style="width:304px"></div><p class="cmp-val">1,064</p></div></div>
+<div class="cmp-row open"><p class="cmp-lab">Qualcomm llama.cpp, open kernels</p><div class="cmp-track"><div class="cmp-fill" style="width:300px"></div><p class="cmp-val">1,049</p></div></div>
+</div>
+<div class="cmp-group">
+<div class="cmp-head"><h3>Gemma 4 E2B · 4,096-token prompt</h3><p class="cmp-badge">Mojo 1.05x faster</p></div>
+<div class="cmp-row mojo"><p class="cmp-lab">Mojo (AdrenoBLAS recipes)</p><div class="cmp-track"><div class="cmp-fill" style="width:860px"></div><p class="cmp-val">3,012</p></div></div>
+<div class="cmp-row"><p class="cmp-lab">Qualcomm llama.cpp + kernel library</p><div class="cmp-track"><div class="cmp-fill" style="width:823px"></div><p class="cmp-val">2,881</p></div></div>
+<div class="cmp-row open"><p class="cmp-lab">Qualcomm llama.cpp, open kernels</p><div class="cmp-track"><div class="cmp-fill" style="width:604px"></div><p class="cmp-val">2,114</p></div></div>
+</div>
+<div class="cmp-group">
+<div class="cmp-head"><h3>Llama 3.2 3B · 512-token prompt</h3><p class="cmp-badge">Mojo 1.75x faster</p></div>
+<div class="cmp-row mojo"><p class="cmp-lab">Mojo (AdrenoBLAS recipes)</p><div class="cmp-track"><div class="cmp-fill" style="width:724px"></div><p class="cmp-val">2,537</p></div></div>
+<div class="cmp-row"><p class="cmp-lab">Qualcomm llama.cpp + kernel library</p><div class="cmp-track"><div class="cmp-fill" style="width:413px"></div><p class="cmp-val">1,446</p></div></div>
+<div class="cmp-row open"><p class="cmp-lab">Qualcomm llama.cpp, open kernels</p><div class="cmp-track"><div class="cmp-fill" style="width:407px"></div><p class="cmp-val">1,425</p></div></div>
+</div>
+</div>
+</section>
+<div id="notes"></div>
+<div id="bar"></div>
+<script>
+const slides = [...document.querySelectorAll("section")];
+const notes = ["Story. The agents followed a methodology modelled on Simon Boehm's CUDA matmul worklog: start from a naive kernel and change one thing at a time, one fp16 GEMM at 4096 cubed rewritten kernel by kernel on the Adreno 850, every step checked against a reference and timed on the phone. Then they chased peak performance by experimenting with data layouts, inspecting the generated assembly and replacing scalar loads with vector loads. The naive kernel ran at 0.028 TFLOP/s. The classic ALU recipe (coalescing, shared memory, register tiles, 128-bit loads, fp16 arithmetic) reached 4.4 TFLOP/s, about half the 8.36 TFLOP/s fp16 ALU peak. The driver also advertises the matrix units through VK_KHR_cooperative_matrix; a microbenchmark measured their peak at 17.5 TFLOP/s, and the first straightforward matrix kernel ran at 1.0, about 6%. That gap drove the rest. The agents read the driver's statistics and dumped its compiled machine code from the pipeline cache (Mesa's disassembler decodes it): the loop fetched each operand with 16 scalar loads per step, because each lane of the matrix unit holds one row of A and one column of B along K. Fixing the data layout fed the units: A stored K-major (3.8), packed panels (10.4), one 64x64 tile per subgroup (14.8), four subgroups per workgroup (16.3), K contiguous inside each tile (16.7 at 4096 cubed; 4 vector loads per step instead of 16). Through the library, 4096 x 4096 x 8192 reaches 17.0 TFLOP/s, 97% of peak; the Q4_0 GEMM dequantizes 4-bit weights in registers and reaches 17.7. AdrenoBLAS packages the experiments: kernel generator, on-device tuner, catalogue of the fastest verified kernel per shape, and a small C runtime with a cuBLAS-style API. AdrenoBLASLt adds a hipBLASLt-style descriptor API with fused epilogues (QKV + RoPE, SwiGLU, residual + RMSNorm sums, GeGLU, bias + GELU) and flash attention; Llama 3.2 3B is 7 calls per layer in a 196-line runner. Mojo: an agent ported the recipes into Mojo's kernels on the same phone. Llama 3.2 3B 512-token prefill went 660 ms (the first Mojo kernels) to 414 (850 tile layout: B K-contiguous in shared memory, one fp16 accumulator over all of K), 289 (flash attention, a port of AdrenoBLAS fa3), 276 (residual, SwiGLU and norm epilogues), 224 (int4 dequantized in registers from packed panels), 213 (QKV with a RoPE epilogue). Re-measured 2026-12-16 on a QDC SM8975 phone: 198.7 to 203.2 ms over 9 runs, about 200 ms (2,537 tok/s in slide 3's 35 \u00b0C-gated runs). The other seven LLMs (Llama 3.2 1B, Qwen3-4B, Qwen3.5-4B, LFM2.5-2.6B, LFM2.5-8B-A1B, Gemma 4 E2B and E4B) got 1.4 to 3.5x. The 1.5-1.75x is against Qualcomm's newest llama.cpp branch (opencl/x2-unified-everything at 827398b, with its kernel library) on the same 850: 1,637 vs 1,060 tok/s at a 4,096-token prompt and 2,565 vs 1,468 at 512 (slide 3). Next, VLAs. They are compute-bound like prefill: pi0's chunk is SigLIP over 3 camera images (27 layers x 768 patch rows), the Gemma 2B prefix (18 layers x 832 rows) and the action expert (18 layers x 64 rows) run for 10 denoising steps, all large matrix products. On the 850 the GPU's matrix units beat the NPU on such work: Llama 3.2 3B prefill at 512 tokens in fp16 takes 214 ms on the GPU (AdrenoBLAS) vs 299-305 ms on the Hexagon NPU (QNN 2.52, logits exact vs fp32); fp16 matrix rate about 17 vs 10 TFLOP/s. Porting is quicker too: the same AdrenoBLASLt calls as Llama (GEMM with fused epilogues, flash attention with masks, LayerNorm, GeGLU) instead of exporting static NPU graphs and compiling them on the phone. Initial result, standalone C runner (ablas/pi0, AdrenoBLASLt), random weights so timing only: one chunk 447 ms in fp16 (vision 84, prefix 230, 10 steps 131-134 ms), 392 ms with Q4_0 weights. pi0 has not been run on the 850's NPU. Not yet in Mojo: that port is next, as was done for Llama.", "The 15-kernel worklog (BLOG-GEMM-WORKLOG.md and gemm_worklog/ in the mojo-adreno repo). One fp16 GEMM, M = N = K = 4096, fp16 in and out, on a Qualcomm Device Cloud SM8975 reference phone (Adreno 850, stock Vulkan driver). Each bar is the median of three interleaved rounds, each kernel started with the GPU below 45 \u00b0C and no thermal cap; every kernel's output was checked against a double-precision reference first (1,024 sampled outputs). Kernels 1 to 9 run on the shader ALUs: naive, coalesced, readonly inputs (compiles to the same code: the driver already reads A and B through the texture path), shared-memory tiles, 1D and 2D register tiles, 128-bit loads, fp16 arithmetic, and a 15-point tile-size sweep that found nothing better than kernel 8. Kernels 10 to 15 use the matrix units through VK_KHR_cooperative_matrix: the first straightforward version is slower than the best ALU kernel; then A stored K-major, packed panels, one 64x64 tile per subgroup, 4x2 subgroups per workgroup, and tiles with K contiguous inside (driver statistics: 8 texture reads per step down to 2). The naive kernel takes 5 s per GEMM and had to be submitted in 8 slices: Android's GPU watchdog loses the device when one submission runs longer than a couple of seconds. The final kernel matches AdrenoBLAS's own generated kernel for this shape (16.77 TFLOP/s in the same harness). Peaks from microbenchmarks: 8.36 TFLOP/s fp16 on the ALUs, 17.5 on the matrix units.", "Measured 2026-12-16 on one Qualcomm Device Cloud SM8975 reference phone (Adreno 850, Android 17, stock driver), prefill only. The bars: Mojo, llama.cpp with the kernel library and llama.cpp with open kernels run interleaved, every run starting with the GPU at or below 35 \u00b0C and no thermal cap. Llama 3.2 3B: 2 rounds (Mojo 3 prompt passes per round, llama-bench -r 3 per round); 4,096 tokens Mojo 2,550 / 2,565 / 2,666 / 2,630 / 2,529 / 2,605 ms (mean 2,591 ms = 1,581 tok/s), library 1,067 / 1,060, open 1,049 / 1,050; 512 tokens Mojo 201.1 / 202.0 / 201.0 / 203.2 / 202.4 / 201.3 ms (mean 201.8 = 2,537 tok/s), library 1,467 / 1,424, open 1,412 / 1,439. Gemma 4 E2B: 3 rounds after one untimed Mojo warm-up; Mojo 1,358.7 / 1,359.0 / 1,362.5 ms (mean 1,360 ms = 3,012 tok/s), library 2,823 / 2,879 / 2,940, open 2,148 / 2,134 / 2,058. Gemma weights: llama.cpp ggml-org gemma-4-E2B-it Q4_0 GGUF; Mojo int4 with an fp16 scale per 64 weights. Both run Gemma's KV-shared layers on the last prompt row only. The kernel library adds 36% on Gemma and about 1% on Llama. An earlier Llama session (start below 45 \u00b0C) gave Mojo 1,637 / 2,565 and llama.cpp 1,060 / 1,468 at 4,096 / 512, the same ratios. The rest of this note is that earlier session. llama.cpp: qualcomm/llama.cpp branch opencl/x2-unified-everything at 827398b (2026-12-15, adds cooperative-matrix GEMM and flash attention), Android OpenCL build, llama-bench -ngl 99 -r 3 (mean of 3 after a warm-up), GGUF from our F16 via llama-quantize Q4_0. 4,096 tokens: kernel library + flash attention 1,060 tok/s (1,061 with micro-batch 1024, 975 with 2048), open kernels 1,052, flash attention off 658 (library) and 657 (open); the Dec 9 build b8e1f3f with the library 1,057. 512 tokens: library + flash attention 1,468, library without 1,417, open kernels 1,422 (flash attention on) and 1,430 (off), Dec 9 build 1,418. \"Kernel library\" = Qualcomm's closed libadreno-opencl-kernels.so (benchmarking allowed by its licence). Mojo: mojo-adreno main, Llama runner with the Adreno 850 path (LLAMA_GEMM=k: AdrenoBLAS tile layouts, int4 dequantized in registers, fused epilogues, flash attention ported from AdrenoBLAS), whole prompt in one pass; 4,096 tokens 2,521 / 2,488 / 2,498 ms (mean 2,502 ms = 1,637 tok/s), 512 tokens 200.7 / 199.4 / 198.7 ms (mean 199.6 ms = 2,565 tok/s). Checks: at 4K Mojo's last-prompt-row logits match its reference path (KL 4.5e-4, same top 5) and the first decode steps match (KL under 2.5e-4). Gemma at 4K: Mojo's Adreno 850 path and its plain path give the same 16 greedy tokens, logits KL 2e-6 to 3e-4, same top 5. Qualcomm's quoted 1,253 tok/s for 3B prefill did not state a prompt length; on this phone their branch measured between 1,060 (4,096 tokens) and 1,468 (512 tokens)."];
+let i = Math.max(0, Math.min(slides.length - 1, (parseInt(location.hash.slice(1)) || 1) - 1));
+function fit() {
+  const s = Math.min(innerWidth / 1920, innerHeight / 1080);
+  const x = (innerWidth - 1920 * s) / 2, y = (innerHeight - 1080 * s) / 2;
+  slides.forEach(el => el.style.transform = `translate(${x}px, ${y}px) scale(${s})`);
+}
+function show(n) {
+  i = Math.max(0, Math.min(slides.length - 1, n));
+  slides.forEach((el, k) => el.classList.toggle("current", k === i));
+  document.getElementById("notes").textContent = notes[i];
+  document.getElementById("bar").textContent = `${i + 1} / ${slides.length} · ← → to move · N for speaker notes`;
+  history.replaceState(null, "", "#" + (i + 1));
+}
+addEventListener("keydown", e => {
+  if (["ArrowRight", "PageDown", " "].includes(e.key)) show(i + 1);
+  else if (["ArrowLeft", "PageUp"].includes(e.key)) show(i - 1);
+  else if (e.key === "Home") show(0);
+  else if (e.key === "End") show(slides.length - 1);
+  else if (e.key === "n" || e.key === "N") {
+    const el = document.getElementById("notes"); el.style.display = el.style.display === "block" ? "none" : "block";
+  }
+});
+addEventListener("click", e => { if (!e.target.closest("#notes")) show(e.clientX > innerWidth / 2 ? i + 1 : i - 1); });
+addEventListener("resize", fit);
+fit(); show(i);
+</script>
+</body>
+</html>

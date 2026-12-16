@@ -1,0 +1,87 @@
+<section id="onepager" class="onepager">
+<div>
+<p class="eyebrow">ADRENO 850 GPU&nbsp;</p>
+<h1>Agents built AdrenoBLAS, then taught Mojo with it</h1>
+<p class="sub">AI agents designed, measured and verified every kernel on the phone, then carried the recipes into Mojo’s LLM kernels.</p>
+</div>
+<div class="journey">
+<p class="step">1 · How the agents worked: start naive (Simon Boehm’s CUDA worklog), then chase peak via layout, assembly and vector loads</p>
+<div class="stages">
+<div class="stage">
+<p class="name">Start naive</p>
+<p class="num">0.028 <span class="unit">TFLOP/s</span></p>
+<p class="desc">One thread per output, fp16 4096³</p>
+</div>
+<div class="stage">
+<p class="name">ALUs first</p>
+<p class="num">4.4</p>
+<p class="desc">Coalescing, tiling, fp16 math</p>
+</div>
+<div class="stage mx">
+<p class="name">Matrix units</p>
+<p class="num">1.0 <span class="unit">of 17.5</span></p>
+<p class="desc">Driver-advertised; first kernel: 6%</p>
+</div>
+<div class="stage mx">
+<p class="name">Read the assembly</p>
+<p class="num">16 → 4 <span class="unit">loads</span></p>
+<p class="desc">Scalar loads → 128-bit vector loads</p>
+</div>
+<div class="stage mx">
+<p class="name">Fix the layout</p>
+<p class="num">16.7</p>
+<p class="desc">K-major, panels, K-contiguous tiles</p>
+</div>
+<div class="stage peak">
+<p class="name">Peak</p>
+<p class="num">17.0</p>
+<p class="desc">97% of the matrix peak</p>
+</div>
+</div>
+</div>
+<div class="lower">
+<div class="card lib">
+<p class="step">2 · Experiments became a library</p>
+<h3>AdrenoBLAS</h3>
+<ul>
+<li>A kernel generator, an on-device tuner and a catalogue of the winners</li>
+<li>A cuBLAS-style C API; every kernel verified on the phone</li>
+</ul>
+<h3 class="sp">AdrenoBLASLt</h3>
+<ul>
+<li>Fused epilogues: QKV + RoPE, SwiGLU, residual + RMSNorm</li>
+<li>Flash attention: a Llama layer in 7 calls, within 5% of hand-written code</li>
+</ul>
+</div>
+<div class="card mojo">
+<p class="step">3 · The knowledge, carried into Mojo</p>
+<h3>Llama 3.2 3B prefill, 512 tokens</h3>
+<div class="chart" aria-label="Mojo prefill time by step, in milliseconds">
+<div class="bar first"><p class="lab">first Mojo kernels</p><div class="track"><div class="fill" style="width:250px"></div></div><p class="val">660 ms</p></div>
+<div class="bar"><p class="lab">+ the 850 tile layout</p><div class="track"><div class="fill" style="width:157px"></div></div><p class="val">414</p></div>
+<div class="bar"><p class="lab">+ flash attention</p><div class="track"><div class="fill" style="width:109px"></div></div><p class="val">289</p></div>
+<div class="bar"><p class="lab">+ fused epilogues</p><div class="track"><div class="fill" style="width:105px"></div></div><p class="val">276</p></div>
+<div class="bar"><p class="lab">+ int4 in registers</p><div class="track"><div class="fill" style="width:85px"></div></div><p class="val">224</p></div>
+<div class="bar"><p class="lab">+ QKV + RoPE fused</p><div class="track"><div class="fill" style="width:81px"></div></div><p class="val">213</p></div>
+<div class="bar"><p class="lab">today (Dec 16)</p><div class="track"><div class="fill" style="width:76px"></div></div><p class="val">200</p></div>
+</div>
+<ul>
+<li>The other 7 phone LLMs: 1.4–3.5x faster</li>
+<li><b>1.5–1.75x</b> Qualcomm’s newest llama.cpp</li>
+</ul>
+</div>
+<div class="card next">
+<p class="step">4 · What it can do next</p>
+<p class="hero">447 ms</p>
+<p class="tag">π0 action chunk on the 850’s GPU: vision 84 + prefix 230 + 10 action steps 133 ms</p>
+<ul class="sp">
+<li>VLAs are compute-bound, like prefill: big matrix products</li>
+<li>There the GPU beats the NPU: Llama 3B fp16 214 vs 300 ms</li>
+<li>Same AdrenoBLASLt calls: no NPU graph export or compile</li>
+<li>Standalone C runner today; Mojo port next</li>
+</ul>
+</div>
+</div>
+<p class="footer"></p>
+<aside>Story. The agents followed a methodology modelled on Simon Boehm's CUDA matmul worklog: start from a naive kernel and change one thing at a time, one fp16 GEMM at 4096 cubed rewritten kernel by kernel on the Adreno 850, every step checked against a reference and timed on the phone. Then they chased peak performance by experimenting with data layouts, inspecting the generated assembly and replacing scalar loads with vector loads. The naive kernel ran at 0.028 TFLOP/s. The classic ALU recipe (coalescing, shared memory, register tiles, 128-bit loads, fp16 arithmetic) reached 4.4 TFLOP/s, about half the 8.36 TFLOP/s fp16 ALU peak. The driver also advertises the matrix units through VK_KHR_cooperative_matrix; a microbenchmark measured their peak at 17.5 TFLOP/s, and the first straightforward matrix kernel ran at 1.0, about 6%. That gap drove the rest. The agents read the driver's statistics and dumped its compiled machine code from the pipeline cache (Mesa's disassembler decodes it): the loop fetched each operand with 16 scalar loads per step, because each lane of the matrix unit holds one row of A and one column of B along K. Fixing the data layout fed the units: A stored K-major (3.8), packed panels (10.4), one 64x64 tile per subgroup (14.8), four subgroups per workgroup (16.3), K contiguous inside each tile (16.7 at 4096 cubed; 4 vector loads per step instead of 16). Through the library, 4096 x 4096 x 8192 reaches 17.0 TFLOP/s, 97% of peak; the Q4_0 GEMM dequantizes 4-bit weights in registers and reaches 17.7. AdrenoBLAS packages the experiments: kernel generator, on-device tuner, catalogue of the fastest verified kernel per shape, and a small C runtime with a cuBLAS-style API. AdrenoBLASLt adds a hipBLASLt-style descriptor API with fused epilogues (QKV + RoPE, SwiGLU, residual + RMSNorm sums, GeGLU, bias + GELU) and flash attention; Llama 3.2 3B is 7 calls per layer in a 196-line runner. Mojo: an agent ported the recipes into Mojo's kernels on the same phone. Llama 3.2 3B 512-token prefill went 660 ms (the first Mojo kernels) to 414 (850 tile layout: B K-contiguous in shared memory, one fp16 accumulator over all of K), 289 (flash attention, a port of AdrenoBLAS fa3), 276 (residual, SwiGLU and norm epilogues), 224 (int4 dequantized in registers from packed panels), 213 (QKV with a RoPE epilogue). Re-measured 2026-12-16 on a QDC SM8975 phone: 198.7 to 203.2 ms over 9 runs, about 200 ms (2,537 tok/s in slide 3's 35 °C-gated runs). The other seven LLMs (Llama 3.2 1B, Qwen3-4B, Qwen3.5-4B, LFM2.5-2.6B, LFM2.5-8B-A1B, Gemma 4 E2B and E4B) got 1.4 to 3.5x. The 1.5-1.75x is against Qualcomm's newest llama.cpp branch (opencl/x2-unified-everything at 827398b, with its kernel library) on the same 850: 1,637 vs 1,060 tok/s at a 4,096-token prompt and 2,565 vs 1,468 at 512 (slide 3). Next, VLAs. They are compute-bound like prefill: pi0's chunk is SigLIP over 3 camera images (27 layers x 768 patch rows), the Gemma 2B prefix (18 layers x 832 rows) and the action expert (18 layers x 64 rows) run for 10 denoising steps, all large matrix products. On the 850 the GPU's matrix units beat the NPU on such work: Llama 3.2 3B prefill at 512 tokens in fp16 takes 214 ms on the GPU (AdrenoBLAS) vs 299-305 ms on the Hexagon NPU (QNN 2.52, logits exact vs fp32); fp16 matrix rate about 17 vs 10 TFLOP/s. Porting is quicker too: the same AdrenoBLASLt calls as Llama (GEMM with fused epilogues, flash attention with masks, LayerNorm, GeGLU) instead of exporting static NPU graphs and compiling them on the phone. Initial result, standalone C runner (ablas/pi0, AdrenoBLASLt), random weights so timing only: one chunk 447 ms in fp16 (vision 84, prefix 230, 10 steps 131-134 ms), 392 ms with Q4_0 weights. pi0 has not been run on the 850's NPU. Not yet in Mojo: that port is next, as was done for Llama.</aside>
+</section>
