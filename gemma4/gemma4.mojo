@@ -10,6 +10,9 @@
 #     GEMMA4_GEMM=q           the batches' projections on fp16 cooperative matrices (lfm2/kernels/lkh.mojo's gemm_hq)
 #     GEMMA4_PRUNE=0          every prompt row through the KV-shared layers (default: the last row only, as llama.cpp)
 #     GEMMA4_GEMV=g4k         decode's int4 matrix-vector products a row a workgroup (default: g4k.gemv_r's lanes a row)
+#     GEMMA4_DATTN=old        decode attention on g4k.attn_scores / attn_values (default: dattn_split, chunks of
+#                             positions, and dattn_merge)
+#     GEMMA4_KV16=0           decode attention over the fp32 K/V caches (default: fp16 copies of them)
 #     GEMMA4_GRAPH=0          each decode step's launches encoded again (default, with a plugin that has
 #                             M_driver_vulkan_graph_*: the step recorded once and replayed)
 #

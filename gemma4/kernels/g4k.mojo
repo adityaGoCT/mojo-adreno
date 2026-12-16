@@ -10,6 +10,7 @@
 # Every workgroup is one 64-lane subgroup unless noted. As in qwen3moe/kernels/moek.mojo: loops before a subgroup sum
 # run the same number of iterations in every lane (guards inside), and reductions after divergent work use shared
 # memory and barriers.
+from std.collections import Array
 from std.math import exp, rsqrt
 from std.memory import stack_allocation
 from max.gpu import barrier, block_idx, global_idx, thread_idx
@@ -254,18 +255,31 @@ def qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, pos: 
     (RMS norm with wk, RoPE, into K cache row `pos`), value heads (RMS norm without a scale, into the V cache). A cache
     row is kvh * hd floats. Lane d holds elements d + 64 k of the head's first half and their partners hd / 2 later;
     the table row of `pos` holds cos | sin of the first half."""
-    _qk_norm_rope(qkv, wq, wk, table, kc, vc, Int(pos), heads, kvh, hd)
+    _qk_norm_rope(qkv, wq, wk, table, kc, vc, Int(pos), heads, kvh, hd, kc.bitcast[Float16](),
+                  vc.bitcast[Float16]())  # unused (no fp16 copies)
 
 
 def qk_norm_rope_d(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, pos: I32, heads: Int32, kvh: Int32,
                    hd: Int32):
     """qk_norm_rope at the position in pos[0] (device memory: a recorded decode step's position)."""
-    _qk_norm_rope(qkv, wq, wk, table, kc, vc, Int(pos[0]), heads, kvh, hd)
+    _qk_norm_rope(qkv, wq, wk, table, kc, vc, Int(pos[0]), heads, kvh, hd, kc.bitcast[Float16](),
+                  vc.bitcast[Float16]())  # unused (no fp16 copies)
+
+
+def qk_norm_rope_h(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, kh: F16, vh: F16, pos: Int32,
+                   heads: Int32, kvh: Int32, hd: Int32):
+    """qk_norm_rope, also writing the K and V rows into fp16 copies of the caches (kh, vh) for dattn_split16."""
+    _qk_norm_rope[True](qkv, wq, wk, table, kc, vc, Int(pos), heads, kvh, hd, kh, vh)
+
+
+def qk_norm_rope_hd(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, kh: F16, vh: F16, pos: I32,
+                    heads: Int32, kvh: Int32, hd: Int32):
+    _qk_norm_rope[True](qkv, wq, wk, table, kc, vc, Int(pos[0]), heads, kvh, hd, kh, vh)
 
 
 @always_inline
-def _qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, p: Int, heads: Int32, kvh: Int32,
-                  hd: Int32):
+def _qk_norm_rope[H16: Bool = False](qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, p: Int, heads: Int32,
+                                    kvh: Int32, hd: Int32, kh: F16, vh: F16):
     var h = Int(block_idx.x)
     var d = Int(thread_idx.x)
     var n = Int(hd)
@@ -281,20 +295,33 @@ def _qk_norm_rope(qkv: F32, wq: F32, wk: F32, table: F32, kc: F32, vc: F32, p: I
         ss += a * a + b * b
     var r = rsqrt(warp_sum(ss) / Float32(n) + EPS)
     if h >= nh + kv:
-        var dst = vc + (p * row + (h - nh - kv) * n)
+        var at = p * row + (h - nh - kv) * n
+        var dst = vc + at
         for e in range(d, half, 64):
-            dst[e] = qkv[base + e] * r
-            dst[e + half] = qkv[base + e + half] * r
+            var a = qkv[base + e] * r
+            var b = qkv[base + e + half] * r
+            dst[e] = a
+            dst[e + half] = b
+            comptime if H16:
+                vh[at + e] = a.cast[DType.float16]()
+                vh[at + e + half] = b.cast[DType.float16]()
         return
     var w = wq if h < nh else wk
-    var dst = (qkv + base) if h < nh else (kc + (p * row + (h - nh) * n))
+    var at = p * row + (h - nh) * n
+    var dst = (qkv + base) if h < nh else (kc + at)
     for e in range(d, half, 64):
         var a = qkv[base + e] * r * w[e]
         var b = qkv[base + e + half] * r * w[e + half]
         var c = table[p * n + e]
         var s = table[p * n + half + e]
-        dst[e] = a * c - b * s
-        dst[e + half] = b * c + a * s
+        var lo = a * c - b * s
+        var hi = b * c + a * s
+        dst[e] = lo
+        dst[e + half] = hi
+        comptime if H16:
+            if h >= nh:
+                kh[at + e] = lo.cast[DType.float16]()
+                kh[at + e + half] = hi.cast[DType.float16]()
 
 
 def attn_scores[NQ: Int](q: F32, kc: F32, y: F32, pos: Int32, first: Int32, kvh: Int32, hd: Int32, capacity: Int32):
@@ -381,6 +408,143 @@ def _attn_values(scores: F32, vc: F32, y: F32, pos: Int, first: Int, nq: Int32, 
             value += p * v[(t0 + k) * row]
         barrier()
     y[h * n + d] = value / total
+
+# ---- decode attention split over chunks of positions (flash decoding) ------------------------------------------------
+# attn_scores + attn_values above give each query head's 64-dimension slice its own workgroup, and each of those runs
+# the whole span: at a 4,096-token context that is 64 workgroups a full layer, each walking 4,096 positions, with the
+# softmax done 8 times a head. Here a workgroup takes DCH positions of one KV head for all its query heads (K and V
+# read once), and dattn_merge combines the chunks' partial outputs (as ../../llama/kernels/lg.mojo's attn_split).
+
+comptime DCH = 32  # positions a workgroup
+comptime DNEG = Float32(-3.0e38)
+
+
+def dattn_split[HD: Int, NQ: Int](q: F32, kc: F32, vc: F32, po: F32, pml: F32, pos: Int32, window: Int32, kvh: Int32,
+                                  capacity: Int32):
+    """Part 1: workgroup (c, g) takes KV head g's positions in chunk first / DCH + c (those in first .. pos; window 0:
+    first = 0) for its NQ query heads: scores (scale 1), the chunk's softmax, P V. Each head's unnormalized output to
+    po[(h capacity / DCH + chunk) HD ..], its (max, sum) to pml. Grid: (chunks of the span, kvh), block 64."""
+    _dattn_split[HD, NQ, DType.float32](q, kc, vc, po, pml, Int(pos), window, kvh, capacity)
+
+
+def dattn_split_d[HD: Int, NQ: Int](q: F32, kc: F32, vc: F32, po: F32, pml: F32, pos: I32, window: Int32, kvh: Int32,
+                                    capacity: Int32):
+    """dattn_split at the position in pos[0]: the grid covers the longest span; chunks past it do nothing."""
+    _dattn_split[HD, NQ, DType.float32](q, kc, vc, po, pml, Int(pos[0]), window, kvh, capacity)
+
+
+def dattn_split16[HD: Int, NQ: Int](q: F32, kc: F16, vc: F16, po: F32, pml: F32, pos: Int32, window: Int32,
+                                    kvh: Int32, capacity: Int32):
+    """dattn_split over the fp16 copies of the caches (half the bytes)."""
+    _dattn_split[HD, NQ, DType.float16](q, kc, vc, po, pml, Int(pos), window, kvh, capacity)
+
+
+def dattn_split16_d[HD: Int, NQ: Int](q: F32, kc: F16, vc: F16, po: F32, pml: F32, pos: I32, window: Int32,
+                                      kvh: Int32, capacity: Int32):
+    _dattn_split[HD, NQ, DType.float16](q, kc, vc, po, pml, Int(pos[0]), window, kvh, capacity)
+
+
+@always_inline
+def _dattn_split[HD: Int, NQ: Int, KT: DType](q: F32, kc: UnsafePointer[Scalar[KT], MutAnyOrigin],
+                                              vc: UnsafePointer[Scalar[KT], MutAnyOrigin], po: F32, pml: F32,
+                                              pos: Int, window: Int32, kvh: Int32, capacity: Int32):
+    comptime LPP = 64 // DCH  # lanes a position for the scores
+    comptime SPAN = HD // LPP  # the dimensions a lane takes there
+    comptime VW = HD // 64  # P V: dimensions a lane
+    var first = max(0, pos - Int(window) + 1) if Int(window) > 0 else 0
+    var c = first // DCH + Int(block_idx.x)
+    if c * DCH > pos:
+        return
+    var g = Int(block_idx.y)
+    var t = Int(thread_idx.x)
+    var row = Int(kvh) * HD
+    var qs = stack_allocation[NQ * HD, Float32, address_space=AddressSpace.SHARED]()
+    var ps = stack_allocation[NQ * DCH, Float32, address_space=AddressSpace.SHARED]()
+    var qg = q + g * NQ * HD
+    for i in range(t, NQ * HD, 64):
+        qs[i] = qg[i]
+    barrier()
+    var k = t // LPP
+    var e = t % LPP
+    var p = c * DCH + k
+    var valid = p >= first and p <= pos
+    var kr = kc + (min(max(p, first), pos) * row + g * HD + e * SPAN)
+    var acc = SIMD[DType.float32, NQ](0)
+    for d in range(0, SPAN, 8):
+        var kv = kr.load[width=8](d).cast[DType.float32]()
+        comptime for j in range(NQ):
+            acc[j] += (qs.load[width=8](j * HD + e * SPAN + d) * kv).reduce_add()
+    var ms = SIMD[DType.float32, NQ](0)
+    var ls = SIMD[DType.float32, NQ](0)
+    comptime for j in range(NQ):
+        var sj = acc[j]
+        comptime for st in range(6):
+            comptime if (1 << st) < LPP:
+                sj += shuffle_xor(sj, UInt32(1 << st))
+        var v = sj if valid else DNEG
+        var m = v
+        comptime for st in range(6):
+            m = max(m, shuffle_xor(m, UInt32(32 >> st)))
+        var w = exp(v - m) if valid else Float32(0)
+        var l = w if e == 0 else Float32(0)
+        comptime for st in range(6):
+            l += shuffle_xor(l, UInt32(32 >> st))
+        if e == 0:
+            ps[j * DCH + k] = w
+        ms[j] = m
+        ls[j] = l
+    barrier()
+    var lo = max(first - c * DCH, 0)
+    var hi = min(pos - c * DCH + 1, DCH)
+    var out = Array[SIMD[DType.float32, VW], NQ](fill=SIMD[DType.float32, VW](0))
+    var vr = vc + (g * HD + VW * t)
+    for kk in range(lo, hi):
+        var vv = vr.load[width=VW]((c * DCH + kk) * row).cast[DType.float32]()
+        comptime for j in range(NQ):
+            out[j] += ps[j * DCH + kk] * vv
+    var slots = Int(capacity) // DCH
+    comptime for j in range(NQ):
+        var h = g * NQ + j
+        po.store((h * slots + c) * HD + VW * t, out[j])
+        if t == 0:
+            pml[(h * slots + c) * 2] = ms[j]
+            pml[(h * slots + c) * 2 + 1] = ls[j]
+
+
+def dattn_merge[HD: Int](po: F32, pml: F32, y: F32, pos: Int32, window: Int32, capacity: Int32):
+    """Part 2: head block_idx.x's output y[h HD ..] from dattn_split's chunks, each rescaled to the largest max.
+    Grid: heads, block 64."""
+    _dattn_merge[HD](po, pml, y, Int(pos), window, capacity)
+
+
+def dattn_merge_d[HD: Int](po: F32, pml: F32, y: F32, pos: I32, window: Int32, capacity: Int32):
+    _dattn_merge[HD](po, pml, y, Int(pos[0]), window, capacity)
+
+
+@always_inline
+def _dattn_merge[HD: Int](po: F32, pml: F32, y: F32, pos: Int, window: Int32, capacity: Int32):
+    comptime VW = HD // 64
+    var h = Int(block_idx.x)
+    var t = Int(thread_idx.x)
+    var first = max(0, pos - Int(window) + 1) if Int(window) > 0 else 0
+    var base = h * (Int(capacity) // DCH)
+    var m = DNEG
+    for c in range(first // DCH, pos // DCH + 1):
+        m = max(m, pml[(base + c) * 2])
+    var l = Float32(0)
+    var acc = SIMD[DType.float32, VW](0)
+    for c in range(first // DCH, pos // DCH + 1):
+        var f = exp(pml[(base + c) * 2] - m)
+        l += pml[(base + c) * 2 + 1] * f
+        acc += po.load[width=VW]((base + c) * HD + t * VW) * f
+    y.store(h * HD + t * VW, acc / l)
+
+
+def to_h_rows(src: F32, dst: F16, start: Int32, n: Int32):
+    """dst[start + e] = fp16(src[start + e]) for e < n: prefill's cache rows into the fp16 copies."""
+    var e = global_idx.x
+    if e < Int(n):
+        dst[Int(start) + e] = src[Int(start) + e].cast[DType.float16]()
 
 
 def argmax(logits: F32, n: Int32, dst: I32, slot: Int32):

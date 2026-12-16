@@ -79,6 +79,12 @@ struct Gemma4(Movable):
     var ple: DeviceBuffer[DType.float32]
     var pga: DeviceBuffer[DType.float32]
     var scores: DeviceBuffer[DType.float32]
+    var dsplit: Bool  # decode attention on g4k.dattn_split / dattn_merge (GEMMA4_DATTN=old: attn_scores / attn_values)
+    var kv16: Bool  # ... over fp16 copies of the K/V caches (GEMMA4_KV16=0: the fp32 caches)
+    var k16: Dict[Int, DeviceBuffer[DType.float16]]  # each own-KV layer's K cache in fp16 (written with the fp32 one)
+    var v16: Dict[Int, DeviceBuffer[DType.float16]]
+    var po: DeviceBuffer[DType.float32]  # dattn_split's partial outputs: [heads][capacity / DCH][head dim]
+    var pml: DeviceBuffer[DType.float32]  # and each chunk's (max, sum)
     var logits: DeviceBuffer[DType.float32]
     var tok: DeviceBuffer[DType.int32]
     # prefill: rows of up to PMAX tokens
@@ -180,7 +186,9 @@ struct Gemma4(Movable):
             if at >= 0:
                 self.lib = OwnedDLHandle(String(spec[byte=at + 1:]))
                 self.graphs = self.lib.check_symbol("M_driver_vulkan_graph_begin")
-        if self.graphs:  # loaded now (the driver compiles each, ~50 ms) rather than in the first decode step
+        self.dsplit = getenv("GEMMA4_DATTN") != "old"
+        self.kv16 = self.dsplit and getenv("GEMMA4_KV16") != "0"
+        if self.graphs and not self.dsplit:  # loaded now (the driver compiles each, ~50 ms), not in the first step
             _ = ctx.compile_function[g4k.qk_norm_rope_d]()
             if self.H // self.KVH == 8:
                 _ = ctx.compile_function[g4k.attn_scores_d[8]]()
@@ -195,6 +203,20 @@ struct Gemma4(Movable):
                 self.vc[l] = ctx.enqueue_create_buffer[DType.float32](n)
                 self.kc[l].enqueue_fill(0)
                 self.vc[l].enqueue_fill(0)
+        self.k16 = Dict[Int, DeviceBuffer[DType.float16]]()
+        self.v16 = Dict[Int, DeviceBuffer[DType.float16]]()
+        if self.kv16:
+            for l in range(self.L):
+                if self.plan[l].src == l:
+                    var n = (self.CAP + PAD) * self.KVH * self.plan[l].hd
+                    self.k16[l] = ctx.enqueue_create_buffer[DType.float16](n)
+                    self.v16[l] = ctx.enqueue_create_buffer[DType.float16](n)
+                    self.k16[l].enqueue_fill(0)
+                    self.v16[l].enqueue_fill(0)
+        if self.CAP % g4k.DCH != 0:
+            raise Error("the context must be a multiple of " + String(g4k.DCH))
+        self.po = ctx.enqueue_create_buffer[DType.float32](self.H * (self.CAP // g4k.DCH) * maxhd)
+        self.pml = ctx.enqueue_create_buffer[DType.float32](self.H * (self.CAP // g4k.DCH) * 2)
         self.rope_s = ctx.enqueue_create_buffer[DType.float32](self.CAP * 256)
         self.rope_f = ctx.enqueue_create_buffer[DType.float32](self.CAP * 512)
         # PMAX rows past the context: a prefill batch's padding rows (p_gemm_q4 reads rows in 128s)
@@ -419,6 +441,35 @@ struct Gemma4(Movable):
             self.layer(l, pos, self.x, self.xn, self.ple, dev)
         self.head(self.xn)
 
+    def dattn[HD: Int, NQ: Int](self, src: Int, pos: Int, win: Int32, chunks: Int, dev: Bool) raises:
+        """Decode attention over the caches of layer src into att: g4k.dattn_split (fp16 or fp32 caches), then
+        dattn_merge. dev: the position from dpos."""
+        var ctx = self.ctx
+        var KVH = Int32(self.KVH)
+        var cap = Int32(self.CAP)
+        var p = Int32(pos)
+        if self.kv16 and dev:
+            ctx.enqueue_function[g4k.dattn_split16_d[HD, NQ]](self.qkv, self.k16[src], self.v16[src], self.po,
+                                                              self.pml, self.dpos, win, KVH, cap,
+                                                              grid_dim=Dim(chunks, self.KVH), block_dim=64)
+        elif self.kv16:
+            ctx.enqueue_function[g4k.dattn_split16[HD, NQ]](self.qkv, self.k16[src], self.v16[src], self.po, self.pml,
+                                                            p, win, KVH, cap, grid_dim=Dim(chunks, self.KVH),
+                                                            block_dim=64)
+        elif dev:
+            ctx.enqueue_function[g4k.dattn_split_d[HD, NQ]](self.qkv, self.kc[src], self.vc[src], self.po, self.pml,
+                                                            self.dpos, win, KVH, cap, grid_dim=Dim(chunks, self.KVH),
+                                                            block_dim=64)
+        else:
+            ctx.enqueue_function[g4k.dattn_split[HD, NQ]](self.qkv, self.kc[src], self.vc[src], self.po, self.pml, p,
+                                                          win, KVH, cap, grid_dim=Dim(chunks, self.KVH), block_dim=64)
+        if dev:
+            ctx.enqueue_function[g4k.dattn_merge_d[HD]](self.po, self.pml, self.att, self.dpos, win, cap,
+                                                        grid_dim=self.H, block_dim=64)
+        else:
+            ctx.enqueue_function[g4k.dattn_merge[HD]](self.po, self.pml, self.att, p, win, cap, grid_dim=self.H,
+                                                      block_dim=64)
+
     def layer(self, l: Int, pos: Int, x: DeviceBuffer[DType.float32], xn: DeviceBuffer[DType.float32],
               ple: DeviceBuffer[DType.float32], dev: Bool = False) raises:
         """Layer l for the token at `pos` (one row): x the residual stream, xn its input norm on entry and the
@@ -441,7 +492,40 @@ struct Gemma4(Movable):
         var table = self.rope_s if self.plan[l].sliding else self.rope_f
         var kc = self.kc[src]
         var vc = self.vc[src]
-        if dev:
+        if self.dsplit:
+            var win = self.WIN if self.plan[l].sliding else 0
+            if self.kv16:
+                if dev:
+                    ctx.enqueue_function[g4k.qk_norm_rope_hd](self.qkv, qn, kn, table, kc, vc, self.k16[src],
+                                                              self.v16[src], self.dpos, Int32(H), Int32(KVH),
+                                                              Int32(hd), grid_dim=heads, block_dim=64)
+                else:
+                    ctx.enqueue_function[g4k.qk_norm_rope_h](self.qkv, qn, kn, table, kc, vc, self.k16[src],
+                                                             self.v16[src], p, Int32(H), Int32(KVH), Int32(hd),
+                                                             grid_dim=heads, block_dim=64)
+            elif dev:
+                ctx.enqueue_function[g4k.qk_norm_rope_d](self.qkv, qn, kn, table, kc, vc, self.dpos, Int32(H),
+                                                         Int32(KVH), Int32(hd), grid_dim=heads, block_dim=64)
+            else:
+                ctx.enqueue_function[g4k.qk_norm_rope](self.qkv, qn, kn, table, kc, vc, p, Int32(H), Int32(KVH),
+                                                       Int32(hd), grid_dim=heads, block_dim=64)
+            var chunks: Int  # the grid: the longest span's chunks (dev), or this step's
+            if dev:
+                chunks = (self.WIN // g4k.DCH + 1) if self.plan[l].sliding else self.CAP // g4k.DCH
+            else:
+                var first = max(0, pos - self.WIN + 1) if self.plan[l].sliding else 0
+                chunks = pos // g4k.DCH - first // g4k.DCH + 1
+            if hd == 256 and H // KVH == 8:
+                self.dattn[256, 8](src, pos, Int32(win), chunks, dev)
+            elif hd == 512 and H // KVH == 8:
+                self.dattn[512, 8](src, pos, Int32(win), chunks, dev)
+            elif hd == 256 and H // KVH == 4:
+                self.dattn[256, 4](src, pos, Int32(win), chunks, dev)
+            elif hd == 512 and H // KVH == 4:
+                self.dattn[512, 4](src, pos, Int32(win), chunks, dev)
+            else:
+                raise Error("decode attention: head dim 256 or 512, 4 or 8 query heads a KV head")
+        elif dev:
             var win = self.WIN if self.plan[l].sliding else 0
             var most = KVH * (self.WIN if self.plan[l].sliding else self.CAP)
             ctx.enqueue_function[g4k.qk_norm_rope_d](self.qkv, qn, kn, table, kc, vc, self.dpos, Int32(H), Int32(KVH),
@@ -658,6 +742,12 @@ struct Gemma4(Movable):
             ctx.enqueue_function[g4k.p_qk_norm_rope](self.pqkv, qn, kn, table, kc, vc, Int32(p0), Int32(H),
                                                      Int32(KVH), Int32(hd), Int32(stride),
                                                      grid_dim=Dim(heads, count), block_dim=64)
+            if own and self.kv16:  # decode reads the fp16 copies (and so do layers shared0.. for the last row)
+                var w = KVH * hd
+                ctx.enqueue_function[g4k.to_h_rows](kc, self.k16[l], Int32(p0 * w), Int32(count * w),
+                                                    grid_dim=groups(count * w, 64), block_dim=64)
+                ctx.enqueue_function[g4k.to_h_rows](vc, self.v16[l], Int32(p0 * w), Int32(count * w),
+                                                    grid_dim=groups(count * w, 64), block_dim=64)
             var win = Int32(self.WIN if self.plan[l].sliding else 0)
             var kcap = Int32(self.CAP + PAD)
             var nq = Int32(H // KVH)
