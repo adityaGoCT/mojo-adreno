@@ -5,6 +5,7 @@
   python3 npu/build.py decode    # npu_decode: npu_decode.cpp (prefill and decode both on the NPU)
   python3 npu/build.py pi0tool   # build/npu/pi0phone: pi0npu_tool (pi0_prefix.cpp on its own) and pi0_f16
   python3 npu/build.py pi0       # build/npu/pi0phone: pi0npu (pi0/pi0npu.mojo: π0's prefix on the NPU)
+  python3 npu/build.py pi085     # build/npu/pi0phone: pi0npu85 (pi0/pi0npu85.mojo: the same on the 850, model85's GPU)
   python3 npu/build.py hybrid_qwen3  # hybrid_qwen3: ternary Qwen3-8B, NPU prefill and GPU decode
   python3 npu/build.py convert   # pc_convert, qwen3_lpbq: the quantized graphs' weights, written on the phone
   python3 npu/build.py graphtool # graph_tool: graph.cpp (any static graph: compile, run, chain) for the phone
@@ -107,6 +108,20 @@ def pi0():
     ab.stage(PI0)
 
 
+def pi085():
+    """pi0/pi0npu85.mojo: π0 with its prefix on the 850's NPU (pi0_prefix.cpp) and the rest on the Adreno 850's matrix
+    units (pi0/model85.mojo), staged with MAX's runtime and the driver plugin."""
+    spec = importlib.util.spec_from_file_location("android_build", ROOT / "android/build.py")
+    ab = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ab)
+    stage_npu(PI0)
+    ab.mojo_object(ROOT / "pi0/pi0npu85.mojo", PI0 / "pi0npu85.o",
+                   includes=[ROOT / "pi0", ROOT / "vla", ROOT / "vla/kernels", ROOT / "pi0/kernels", ROOT / "lfm2/kernels"])
+    sh(*compile_shim((), "pi0_prefix.cpp", PI0), PI0 / "pi0npu85.o", f"-L{ab.BUILD / 'runtime'}",
+       "-lKGENCompilerRTShared", "-ldl", "-o", PI0 / "pi0npu85")
+    ab.stage(PI0)
+
+
 def hybrid_qwen3():
     """npu/hybrid_qwen3.mojo (NPU prefill of ternary Qwen3-8B, then qwen3/model.mojo's GPU decode), linked with
     npu_prefill.cpp and staged like hybrid."""
@@ -159,7 +174,7 @@ def convert():
 
 
 def main():
-    steps = {"tool": tool, "hybrid": hybrid, "decode": decode, "pi0tool": pi0tool, "pi0": pi0,
+    steps = {"tool": tool, "hybrid": hybrid, "decode": decode, "pi0tool": pi0tool, "pi0": pi0, "pi085": pi085,
              "hybrid_qwen3": hybrid_qwen3, "convert": convert, "graphtool": graphtool, "lfm2npu": lfm2npu, "lfm2hybrid": lfm2hybrid}
     for name in sys.argv[1:] or ["tool"]:
         if name not in steps:

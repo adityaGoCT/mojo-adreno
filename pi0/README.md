@@ -23,9 +23,11 @@ run 0 : vision 529.9 ms, projector+embed 2.6 ms, prefix 2560.7 ms, 10 steps 778.
 ```
 
 With Gemma 2B's prefix on the phone's Hexagon NPU instead, a chunk takes **2.05–2.16 s instead of 3.6 s**, with the
-actions within 3.2e-3 of PyTorch's ([below](#the-prefix-on-the-hexagon-npu)). On an Adreno 850 phone, through
-AdrenoBLAS's matrix-unit kernels, the whole chunk runs on the GPU in **447 ms** (prefix 230 ms; random weights, timing
-only): [`../ablas/pi0`](https://github.com/adityaGoCT/adrenoblas/tree/main/ablas/pi0). On a Snapdragon X2 Elite laptop, the same
+actions within 3.2e-3 of PyTorch's ([below](#the-prefix-on-the-hexagon-npu)). On an Adreno 850 phone, Mojo on the GPU's
+matrix units with AdrenoBLAS's recipes runs the whole chunk in **527 ms instead of 3.67 s**, with the real weights and
+the actions within 2.6e-3 of PyTorch's ([below](#on-the-adreno-850s-matrix-units)). AdrenoBLAS's own C version takes
+447 ms (random weights, timing only):
+[`../ablas/pi0`](https://github.com/adityaGoCT/adrenoblas/tree/main/ablas/pi0). On a Snapdragon X2 Elite laptop, the same
 split takes **1.82–1.85 s instead of 3.1–3.9 s** ([below](#the-chunk-with-the-npu-prefix)).
 
 **The action chunk matches PyTorch fp32 within 1.1e-5.** The stated tolerance is 2e-5 absolute on the actions.
@@ -83,6 +85,105 @@ Still true from the per-launch profile (`PI0_PROFILE=1`):
   64 × 128 blocks, and the prefix took 6.5 s.
 - **The prefix synchronizes after each layer.** The driver plugin submits 64 launches at a time
   (`VK_SUBMIT_EVERY`), and 64 of these outlast the GPU's watchdog: the device is lost.
+
+## On the Adreno 850's matrix units
+
+`model85.mojo` (kernels in [`kernels/p85.mojo`](kernels/p85.mojo), runner `pi085.mojo`) is the same forward pass on
+the Adreno 850's matrix units (KHR cooperative matrices), built from AdrenoBLAS's and AdrenoBLASLt's recipes. With
+the real `pi0_base` weights on a QDC SM8975 phone, every stage is checked against the same PyTorch dumps:
+
+```
+weights: 5.420777472 GB fp16 matrices on the device; loaded in 7.5 s
+check vision (SigLIP So400m, 3 x 256 x 1152) : max abs error 0.08094406127929688 (largest reference value 35.562591552734375)
+   vision : mean abs error 0.0005528465290514836 ; 0 of 884736 off by > 1% of the largest
+check image tokens (projector) : max abs error 0.049587249755859375 (largest reference value 21.04217529296875)
+check prefix K cache, worst of 18 layers (layer 17) : max abs error 0.13409423828125 (largest reference value 13.144657135009766)
+check prefix V cache, worst of 18 layers : max abs error 0.2722001075744629 (largest reference value 19.82141876220703)
+check actions (50 x 32) : max abs error 0.002630174160003662 (largest reference value 1.1481670141220093)
+run 1 : vision 95.9 ms, projector+embed 2.5 ms, prefix 296.9 ms, 10 steps 151.8 ms ( 15.2 ms/step ); chunk 526.6 ms
+```
+
+| Adreno 850, one chunk | vision | prefix | 10 steps | chunk | actions vs PyTorch |
+|---|---|---|---|---|---|
+| `model.mojo` (fp32, the 840's kernels) | 398 ms | 2,568 ms | 716 ms | 3,673 ms | 9.9e-6 |
+| `model85.mojo` (fp16 operands, matrix units) | 90–96 ms | 296–299 ms | 152–155 ms | **527–528 ms** | 2.6e-3 |
+| AdrenoBLAS's C version (random weights) | 84 ms | 230 ms | 134 ms | 447 ms | not checked |
+
+Six runs after a cool start (GPU below 41 °C); the chunk is timed without synchronizing between stages.
+
+How it is computed:
+
+- **Products** keep both operands in the tile layout of AdrenoBLAS's fastest kernel: X in 64 × 16 row tiles
+  (`lkh.pack_x`), each weight matrix converted once at load into 16 × 64 column tiles. Both load straight from
+  global memory into cooperative matrices, with K known at compile time and one 64 × 64 accumulator per subgroup
+  (`mm_rck`, 2 × 2 or 2 × 1 subgroups a workgroup). Gemma's gate|up (896 × 32768 × 2048) runs at about
+  16.8 TFLOP/s.
+- **Epilogues** do the finishing work on the way out (`mm_epi`): fp32 accumulators go through shared memory, then
+  bias, GELU, the residual add, packing as the next product's X, or (SigLIP's q|k|v) the split into heads. Gemma's
+  GeGLU is in the gate|up product (`geglu_rc`), as in AdrenoBLASLt.
+- **Attention**: SigLIP's 48 heads × images run in one pass (`fa`). Per key tile, scores go to shared memory,
+  each row keeps a reference max that moves only when a key beats it by 8, P goes to fp16, and P V accumulates in
+  fp32. Gemma's single K/V head stacks the 8 query heads into one product (scores, masked softmax, P V).
+- **Precision**: SigLIP's, the projector's and Gemma's products accumulate in fp32, the expert's and gate|up in
+  fp16 (`PI85_F32` changes the list). Before the epilogue work, every product in fp16 took 652–676 ms a chunk
+  instead of 689–714 ms, but the actions differed by 1.0e-2. With these choices they differ by 2.6e-3.
+
+Where the time goes (measured by leaving operations out): the prefix's gate|up and down products take about
+220 ms of its 296 ms. Its attention takes about 43 ms. The expert's 64-row products read 34 MB of weights a layer
+and run near memory speed (about 84 ms of the 10 steps), and its attention takes about 44 ms.
+
+```bash
+D=/data/local/tmp/vla/pi0                                                # checkpoint and ref/ as in "Run it"
+MOJO_SRC=~/runix/modular VLA_ONLY=pi085 python3 android/build.py vla    # build/android/pi085/
+MOJO_SRC=~/runix/modular VLA_ONLY=test85 python3 android/build.py vla   # the kernels' tests
+adb push build/android/pi085/. $D/bin/
+adb shell "cd $D/bin; LD_LIBRARY_PATH=. MODULAR_DRIVER_PLUGINS=vulkan@./libM_driver_vulkan.so ./pi085 ../model.safetensors ../ref 6"
+```
+
+`pi085.mojo`'s header lists its switches: fp32 accumulators, K chunks, fused attention, epilogues, profiling.
+
+### With the prefix on the 850's NPU
+
+`pi0npu85.mojo` runs Gemma 2B's prefix on the same phone's Hexagon NPU (V85) and everything else on the GPU as above.
+The prefix uses the fp16 graphs described [below](#the-prefix-on-the-hexagon-npu), compiled from the real weights.
+The GPU holds no Gemma 2B weights (`Pi85(gemma=False)`: 1.46 GB instead of 5.4 GB). As each graph finishes, its
+three layers' K go straight into the expert's fp16 K cache, and their V is transposed on the CPU into the V cache,
+while the NPU runs the next graph.
+
+Both programs ran on the same phone, alternating, each started at 34–40 °C with nothing else running (two rounds of
+three chunks each):
+
+| Stage | NPU prefix (`pi0npu85`) | All on the GPU (`pi085`) |
+|---|---|---|
+| Vision | 82–86 ms | 87–94 ms |
+| **Prefix** | **383–396 ms** (NPU 362–386 ms) | 290–295 ms |
+| 10 steps | 149–150 ms | 151–152 ms |
+| **Action chunk** | **604–640 ms** | 522–531 ms |
+| Actions vs PyTorch (largest 1.15) | 8.5e-3 | 2.6e-3 |
+
+- **On the 850 the GPU's prefix is faster than the NPU's:** 290–295 ms against 362–386 ms. Reading the embeddings
+  back, converting them to fp16 and handing over the last graph's K/V add 5–23 ms to the NPU's time.
+- **The GPU is free while the NPU runs the prefix.** Run back to back, the GPU's share of a chunk (vision and the
+  steps, about 235 ms) could overlap the NPU's next prefix, about one chunk every 380 ms instead of every 527 ms.
+  This is not implemented.
+- **Accuracy:** the NPU's K/V reach the expert within 0.114 (K) and 0.297 (V) of PyTorch's (worst layer, 17). Fed
+  the reference's own embeddings (`pi0npu_tool`), they are within 0.085 and 0.158.
+- Compiling the six graphs takes 53 minutes, once, on the phone (64–862 s a graph, one graph a process). They load in
+  4.7 s.
+
+```bash
+PYTHONPATH=build/npu/pydeps python3 npu/export_pi0.py   # build/npu/pi0: the six graphs, recipe.txt (reads only the
+                                                       # checkpoint's header and norms: the phone converts the rest)
+python3 npu/build.py pi0tool                                                     # pi0npu_tool, pi0_f16
+MOJO_SRC=~/runix/modular python3 npu/build.py pi085                             # build/npu/pi0phone/pi0npu85
+P=/data/local/tmp/pi0npu
+# push the graphs (part*.onnx, npu.txt, recipe.txt, manifest.txt) to $P and build/npu/pi0phone/. to /data/local/tmp/npu
+adb shell "cd $P && /data/local/tmp/npu/pi0_f16 $D/model.safetensors recipe.txt gemma.bin"   # gemma.bin, 4 s
+adb shell "cd $P && sh run_pi0npu.sh compile"                                    # once
+adb shell "cp /data/local/tmp/npu/libQnn* /data/local/tmp/npu/libonnxruntime.so $D/bin/"  # QNN looks next to the binary
+adb push build/npu/pi0phone/pi0npu85 $D/bin/
+adb shell "cd $D/bin; LD_LIBRARY_PATH=.:/system/lib64:/vendor/lib64 ADSP_LIBRARY_PATH=$D/bin MODULAR_DRIVER_PLUGINS=vulkan@./libM_driver_vulkan.so ./pi0npu85 ../model.safetensors ../ref $P 3"
+```
 
 ## The prefix on the Hexagon NPU
 

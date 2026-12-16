@@ -167,14 +167,16 @@ def qwen3():
 def vla():
     """The vision-language-action models: smolvla/smolvla.mojo (SmolVLA) and pi0/pi0.mojo (pi0), each its
     model.mojo's forward pass on the kernels of vla/kernels, reading the checkpoint's model.safetensors itself
-    (vla/safetensors.mojo). VLA_ONLY=smolvla or pi0 builds one."""
-    for name in ("smolvla", "pi0"):
+    (vla/safetensors.mojo); pi0/pi085.mojo, pi0 on the Adreno 850's matrix units (pi0/model85.mojo, pi0/kernels,
+    lfm2/kernels). VLA_ONLY=smolvla, pi0 or pi085 builds one."""
+    for name, folder in (("smolvla", "smolvla"), ("pi0", "pi0"), ("pi085", "pi0"), ("test85", "pi0")):
         if os.environ.get("VLA_ONLY", name) != name:
             continue
         out = BUILD / name
         out.mkdir(parents=True, exist_ok=True)
-        mojo_object(ROOT / name / f"{name}.mojo", out / f"{name}.o",
-                    includes=[ROOT / name, ROOT / "vla", ROOT / "vla/kernels"])
+        extra = [ROOT / "pi0/kernels", ROOT / "lfm2/kernels"] if name in ("pi085", "test85") else []
+        mojo_object(ROOT / folder / f"{name}.mojo", out / f"{name}.o",
+                    includes=[ROOT / folder, ROOT / "vla", ROOT / "vla/kernels", *extra])
         link(out, name, [out / f"{name}.o"])
 
 

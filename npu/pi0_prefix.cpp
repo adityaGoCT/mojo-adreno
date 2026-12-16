@@ -294,6 +294,19 @@ void pi0npu_kv(int layer, int which, float* dst, int n) {
   for (size_t i = 0; i < size_t(n) * HD; i++) dst[i] = src[i];
 }
 
+// Layer `layer`'s K as the NPU wrote it (fp16 [rows][256], after RoPE): pi0/model85.mojo's K cache layout, so the
+// GPU copies it as is.
+const void* pi0npu_k16(int layer) { return g->k[layer].data(); }
+
+// Layer `layer`'s V, rows 0 .. n-1, transposed into dst (fp16 [256][ld], columns 0 .. n-1; the rest untouched):
+// pi0/model85.mojo's V cache layout (vt).
+void pi0npu_vt16(int layer, void* dst, int n, int ld) {
+  const __fp16* src = g->v[layer].data();
+  __fp16* out = static_cast<__fp16*>(dst);
+  for (int r = 0; r < n; r++)
+    for (int c = 0; c < HD; c++) out[size_t(c) * ld + r] = src[size_t(r) * HD + c];
+}
+
 const char* pi0npu_error() { return g ? g->error.c_str() : "pi0npu_open not called"; }
 
 void pi0npu_close() {
