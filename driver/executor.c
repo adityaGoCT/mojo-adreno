@@ -79,6 +79,9 @@ static int in_cmd;             // commands in `cmd`
 static int nsubmitted;         // command buffers submitted since the last wait
 static int pending;            // commands since the last wait
 static int profile;
+static int profile_repeat;  // VK_PROFILE_REPEAT=n: a batch of >= 64 commands in one submission runs n more times
+                            // after it finishes, each timed (a forward pass is idempotent); the GPU clock is warm
+                            // by then, unlike a lone submission after the host's recording
 static VkPipelineCache pipeline_cache;
 static char pipeline_cache_path[512];
 static char error[512];        // the first error since the last answer
@@ -139,6 +142,60 @@ static module_t* modules;
 static uint64_t nmodules;
 static buffer_t params;      // the arena for launches' params buffers
 static uint64_t params_used;
+
+// Freed buffers are kept and handed to later allocations of the same size: every command starts after a barrier
+// on the ones before it, and host writes and reads wait for the GPU, so a later user of the memory cannot overlap an
+// earlier one. Freeing therefore neither waits for the GPU nor calls vkFreeMemory (a scratch buffer per kernel, as
+// MAX's ops allocate, cost a GPU drain and an allocation each). Past POOL_CAP bytes, the GPU is waited for and the
+// pool released. VK_POOL=0 turns it off.
+static void flush(void);
+static buffer_t* fpool;
+static int nfpool, capfpool;
+static uint64_t fpool_bytes;
+#define POOL_CAP (512ull << 20)
+
+static void pool_release(void) {
+  if (!nfpool) return;
+  flush();
+  for (int i = 0; i < nfpool; ++i) {
+    vkDestroyBuffer(dev, fpool[i].buf, NULL);
+    vkFreeMemory(dev, fpool[i].mem, NULL);
+  }
+  nfpool = 0;
+  fpool_bytes = 0;
+}
+
+static int pool_on(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char* e = getenv("VK_POOL");
+    on = !(e && e[0] == '0');
+  }
+  return on;
+}
+
+static int pool_take(buffer_t* b, uint64_t size) {
+  if (!size) size = 4;
+  for (int i = nfpool - 1; i >= 0; --i)
+    if (fpool[i].size == size) {
+      *b = fpool[i];
+      fpool[i] = fpool[--nfpool];
+      fpool_bytes -= size;
+      return 1;
+    }
+  return 0;
+}
+
+static void pool_put(buffer_t* b) {
+  if (nfpool == capfpool) {
+    capfpool = capfpool ? 2 * capfpool : 64;
+    fpool = realloc(fpool, capfpool * sizeof *fpool);
+  }
+  fpool[nfpool++] = *b;
+  fpool_bytes += b->size;
+  b->buf = VK_NULL_HANDLE;
+  if (fpool_bytes > POOL_CAP) pool_release();
+}
 
 static buffer_t* buffer(uint64_t id) {
   return id && id <= nbuffers && buffers[id - 1].buf ? &buffers[id - 1] : NULL;
@@ -334,7 +391,7 @@ static int begin_command(void) {
     if (!pending) batch_start = now_ms();
     cmd = cmds[nsubmitted];
     VkCommandBufferBeginInfo bbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bbi.flags = profile_repeat ? 0 : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(cmd, 0);
     vkBeginCommandBuffer(cmd, &bbi);
   }
@@ -358,6 +415,24 @@ static void flush(void) {
     fprintf(stderr, "%d commands in %d submissions (+%d of graphs): recorded over %.1f ms, then waited %.1f ms\n",
             pending, nsubmitted, graph_submitted, t0 - batch_start, now_ms() - t0);
   if (r != VK_SUCCESS) fail("%d commands failed: VkResult %d", pending, (int)r);
+  if (profile_repeat && nsubmitted == 1 && !graph_submitted && pending >= 64) {
+    double best = 1e30, sum = 0;
+    for (int i = 0; i < profile_repeat; ++i) {
+      VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+      si.commandBufferCount = 1;
+      si.pCommandBuffers = &cmds[0];
+      double t = now_ms();
+      if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS || vkQueueWaitIdle(queue) != VK_SUCCESS) {
+        fail("profile repeat failed");
+        break;
+      }
+      t = now_ms() - t;
+      sum += t;
+      if (t < best) best = t;
+    }
+    fprintf(stderr, "  the %d commands %d more times: best %.1f ms, mean %.1f ms\n", pending, profile_repeat, best,
+            sum / profile_repeat);
+  }
   nsubmitted = 0;
   graph_submitted = 0;
   pending = 0;
@@ -601,17 +676,25 @@ void vkx_handle(uint32_t op, const char* p, uint32_t n, const char* tail, uint64
       nbuffers = w[0];
     }
     if (buffers[w[0] - 1].buf) return fail("buffer %llu already exists", (unsigned long long)w[0]);
-    if (make_buffer(&buffers[w[0] - 1], w[1])) return fail("cannot allocate %llu bytes", (unsigned long long)w[1]);
+    if (pool_on() && pool_take(&buffers[w[0] - 1], w[1])) return;
+    if (make_buffer(&buffers[w[0] - 1], w[1])) {
+      pool_release();  // memory held by the pool, then once more
+      if (make_buffer(&buffers[w[0] - 1], w[1])) return fail("cannot allocate %llu bytes", (unsigned long long)w[1]);
+    }
     return;
   }
   case OP_FREE: {
     buffer_t* b = n == 8 ? buffer(w[0]) : NULL;
     if (!b) return fail("bad buffer to free");
+    graphs_drop(0, w[0]);
+    if (pool_on()) {
+      pool_put(b);  // reused by a later allocation of its size: no wait, no vkFreeMemory
+      return;
+    }
     flush();  // the batch may still use it
     vkDestroyBuffer(dev, b->buf, NULL);
     vkFreeMemory(dev, b->mem, NULL);
     b->buf = VK_NULL_HANDLE;
-    graphs_drop(0, w[0]);
     return;
   }
   case OP_WRITE: {  // id, offset, bytes
@@ -788,6 +871,8 @@ static int has_extension(VkPhysicalDevice pd, const char* name) {
 int vkx_init(int submit_every_default) {
   const char* env = getenv("VK_SERVER_PROFILE");
   profile = env && *env ? atoi(env) : 0;
+  env = getenv("VK_PROFILE_REPEAT");
+  profile_repeat = env && *env ? atoi(env) : 0;
   env = getenv("VK_BIG_LAUNCH");  // with VK_SUBMIT_EVERY > 1: launches this large go alone, smaller ones batch
   if (env && atol(env) > 0) big_launch = atol(env);
   env = getenv("VK_SUBMIT_EVERY");

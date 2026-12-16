@@ -31,6 +31,13 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <limits.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -155,6 +162,7 @@ struct Leaf {
   int64_t arg = -1, offset = 0, bytes = 8;  // where the value sits in the arguments
   int blockDim = -1;                         // or a params slot holding block_dim.x/.y/.z
   bool used = true;                          // a buffer the kernel reads or writes
+  bool written = true;                       // a buffer the kernel may write
 };
 
 struct Description {
@@ -184,7 +192,8 @@ bool describe(const std::string &spirv, Description &out) {
   if (const Json *buffers = json.get("buffers"))
     for (const Json &b : buffers->items) {
       const Json *access = b.get("access");
-      out.buffers.push_back({b.integer("arg"), b.integer("offset"), 8, -1, !access || access->text != "none"});
+      out.buffers.push_back({b.integer("arg"), b.integer("offset"), 8, -1, !access || access->text != "none",
+                             !access || (access->text != "none" && access->text != "read")});
     }
   if (const Json *params = json.get("params"); params && params->kind == Json::Object) {
     out.hasParams = true;
@@ -281,6 +290,58 @@ Memory *mem(M_driver_memory_view_t view) {
   return view ? reinterpret_cast<Memory *>(view->memory) : nullptr;
 }
 
+#ifdef __APPLE__
+// VK_REMOTE_FILES="<host path>=<device path>[;...]": a write whose source bytes lie in one mapping of a listed
+// host file (MAX copies GGUF weights straight from the reader's memmap) becomes an OP_FILE request, which the
+// executor serves from its copy of the file, instead of sending the bytes over a slow transport.
+bool fileBacked(const void *src, uint64_t n, std::string &devicePath, uint64_t &fileOffset) {
+  static std::vector<std::pair<std::string, std::string>> files = [] {
+    std::vector<std::pair<std::string, std::string>> out;
+    const char *e = getenv("VK_REMOTE_FILES");
+    std::string spec = e ? e : "";
+    size_t at = 0;
+    while (at < spec.size()) {
+      size_t end = spec.find(';', at);
+      std::string item = spec.substr(at, end == std::string::npos ? std::string::npos : end - at);
+      size_t eq = item.find('=');
+      if (eq != std::string::npos) {
+        char real[PATH_MAX];
+        std::string host = item.substr(0, eq);
+        out.push_back({realpath(host.c_str(), real) ? std::string(real) : host, item.substr(eq + 1)});
+      }
+      if (end == std::string::npos)
+        break;
+      at = end + 1;
+    }
+    return out;
+  }();
+  if (files.empty())
+    return false;
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  if (proc_regionfilename(getpid(), reinterpret_cast<uint64_t>(src), path, sizeof path) <= 0)
+    return false;
+  auto it = std::find_if(files.begin(), files.end(), [&](auto &f) { return f.first == path; });
+  if (it == files.end())
+    return false;
+  mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(src);
+  mach_vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t object = MACH_PORT_NULL;
+  if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                     reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+    return false;
+  uint64_t s = reinterpret_cast<uint64_t>(src);
+  if (s < address || s + n > address + size)
+    return false;
+  devicePath = it->second;
+  fileOffset = info.offset + (s - address);
+  return true;
+}
+#else
+bool fileBacked(const void *, uint64_t, std::string &, uint64_t &) { return false; }
+#endif
+
 M_driver_status_t write(M_driver_memory_view_t dst, const void *src) {
   Memory *m = mem(dst);
   if (!m || !src)
@@ -296,6 +357,17 @@ M_driver_status_t write(M_driver_memory_view_t dst, const void *src) {
   for (uint64_t done = 0; done < dst->size; done += piece) {
     uint64_t header[2] = {m->buffer, m->base + dst->offset + done};
     uint64_t n = std::min(piece, dst->size - done);
+    std::string devicePath;
+    uint64_t fileOffset = 0;
+    if (fileBacked(static_cast<const char *>(src) + done, n, devicePath, fileOffset)) {
+      uint64_t fheader[4] = {m->buffer, m->base + dst->offset + done, fileOffset, n};
+      if (env("DEBUG"))
+        fprintf(stderr, "vulkan driver: write of %llu bytes served from %s at %llu\n",
+                static_cast<unsigned long long>(n), devicePath.c_str(), static_cast<unsigned long long>(fileOffset));
+      if (!call(OP_FILE, fheader, 32, devicePath.data(), devicePath.size()))
+        return failed();
+      continue;
+    }
     if (!call(OP_WRITE, header, 16, static_cast<const char *>(src) + done, n))
       return failed();
   }
@@ -384,6 +456,12 @@ M_driver_status_t execute(Function *f, const M_driver_dim_t &grid, const M_drive
   launch.block[0] = block.x, launch.block[1] = block.y, launch.block[2] = block.z;
   launch.nbind = static_cast<uint32_t>(d.buffers.size());
   std::vector<binding_t> bindings;
+  struct Misaligned {
+    Memory *scratch, *memory;
+    uint64_t at, bytes;
+    bool written;
+  };
+  std::vector<Misaligned> misaligned;
   for (const Leaf &leaf : d.buffers) {
     uint64_t address = 0, offset = 0;
     if (!valueAt(leaf, &address))
@@ -401,7 +479,29 @@ M_driver_status_t execute(Function *f, const M_driver_dim_t &grid, const M_drive
       return lastError = "kernel argument is not a device address of this plugin", M_DRIVER_STATUS_INVALID_ARG;
     if (m == nullBuffer)
       offset = 0;
-    bindings.push_back({m->buffer, m->base + offset});
+    // Vulkan binds storage buffers at offsets that are multiples of the device's minStorageBufferOffsetAlignment;
+    // MAX passes views at any offset (a slice such as input_row_offsets[1:] is 4 bytes in). Such a pointer is
+    // bound to a copy of the rest of its allocation in a scratch buffer, copied back after the launch when the
+    // kernel may write it.
+    uint64_t at = m->base + offset;
+    if (m != nullBuffer && at % deviceInfo().alignment) {
+      uint64_t tail = m->size - offset;
+      M_driver_memory_t scratch;
+      if (M_driver_status_t status = allocate(tail, &scratch))
+        return status;
+      Memory *t = reinterpret_cast<Memory *>(scratch);
+      uint64_t in[5] = {t->buffer, 0, m->buffer, at, tail};
+      if (!call(OP_COPY, in, 40))
+        return failed();
+      misaligned.push_back({t, m, at, tail, leaf.written});
+      if (env("DEBUG_ALIGN"))
+        fprintf(stderr, "vulkan driver: binding %zu at byte %llu of buffer %llu (%llu bytes): via scratch, %s\n",
+                bindings.size(), static_cast<unsigned long long>(at), static_cast<unsigned long long>(m->buffer),
+                static_cast<unsigned long long>(tail), leaf.written ? "copied back" : "read only");
+      bindings.push_back({t->buffer, 0});
+      continue;
+    }
+    bindings.push_back({m->buffer, at});
   }
   std::string params;
   for (const Leaf &leaf : d.slots) {
@@ -418,7 +518,18 @@ M_driver_status_t execute(Function *f, const M_driver_dim_t &grid, const M_drive
   std::string body(reinterpret_cast<const char *>(&launch), sizeof launch);
   body.append(reinterpret_cast<const char *>(bindings.data()), bindings.size() * sizeof(binding_t));
   body += params;
-  return call(OP_LAUNCH, body.data(), body.size()) ? M_DRIVER_STATUS_SUCCESS : failed();
+  if (!call(OP_LAUNCH, body.data(), body.size()))
+    return failed();
+  for (const Misaligned &x : misaligned) {
+    if (x.written) {
+      uint64_t out[5] = {x.memory->buffer, x.at, x.scratch->buffer, 0, x.bytes};
+      if (!call(OP_COPY, out, 40))
+        return failed();
+    }
+    if (M_driver_status_t status = release(reinterpret_cast<M_driver_memory_t>(x.scratch)))
+      return status;
+  }
+  return M_DRIVER_STATUS_SUCCESS;
 }
 
 }  // namespace
