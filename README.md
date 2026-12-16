@@ -148,7 +148,8 @@ The Adreno 850, from a GEMM worklog to faster LLMs: **[AdrenoBLAS: agent-built G
 AdrenoBLAS and AdrenoBLASLt, and carried the recipes into Mojo (Llama 3.2 3B prefill 660 → 200 ms at 512 tokens); then
 Mojo against Qualcomm's own llama.cpp branch on the same phone: Llama 3.2 3B 1.49× faster at 4,096 tokens and 1.75× at
 512, Gemma 4 E2B 1.05× at 4,096. Also as an [HTML slide viewer](docs/presentation-adrenoblas/adrenoblas-to-mojo.html)
-(←/→, N for notes) with [speaker notes](docs/presentation-adrenoblas/adrenoblas-to-mojo-speaker-notes.md).
+(←/→, N for notes) with [speaker notes](docs/presentation-adrenoblas/adrenoblas-to-mojo-speaker-notes.md),
+and as an editable [PowerPoint](docs/presentation-adrenoblas/adrenoblas-to-mojo.pptx) (native charts, notes included).
 
 [![Mojo and MAX on Adreno, title slide](docs/presentation/cover.png)](docs/presentation/mojo-and-max-on-adreno.pdf)
 
