@@ -151,6 +151,12 @@ Mojo against Qualcomm's own llama.cpp branch on the same phone: Llama 3.2 3B 1.4
 (←/→, N for notes) with [speaker notes](docs/presentation-adrenoblas/adrenoblas-to-mojo-speaker-notes.md),
 and as an editable [PowerPoint](docs/presentation-adrenoblas/adrenoblas-to-mojo.pptx) (native charts, notes included).
 
+π0 on the Adreno 850 in one slide: **[π0 in Mojo on the Adreno 850](docs/presentation-pi0/pi0-in-mojo-on-the-adreno-850.pdf)**
+(PDF): AdrenoBLAS's recipes written in Mojo run a 50-action chunk of lerobot/pi0_base in 527 ms, 7.0× faster than
+portable Mojo kernels and 10.7× faster than vla.cpp (F16) on Qualcomm's llama.cpp; the GPU's prefix beats the
+Hexagon NPU's, 295 against 370 ms. Also as an editable [PowerPoint](docs/presentation-pi0/pi0-in-mojo-on-the-adreno-850.pptx)
+(native chart, notes included).
+
 [![Mojo and MAX on Adreno, title slide](docs/presentation/cover.png)](docs/presentation/mojo-and-max-on-adreno.pdf)
 
 | backend | path |

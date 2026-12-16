@@ -1,0 +1,55 @@
+<section id="pi0" class="pi0">
+<p class="eyebrow">ADRENO 850 · π0 VISION-LANGUAGE-ACTION MODEL · REAL WEIGHTS</p>
+<h1>π0 in Mojo on the Adreno 850: one action chunk in 527 ms</h1>
+<p class="sub">AdrenoBLAS’s GEMM recipes, written in Mojo, run Physical Intelligence’s 3.3B-parameter robot policy end to end on the GPU’s matrix units: 3 camera images and an instruction in, 50 actions out.</p>
+<div class="top">
+<div class="chartbox" aria-label="Time for one 50-action chunk on the Adreno 850, lower is better: Mojo with AdrenoBLAS recipes 527 ms, Mojo with portable fp32 kernels 3,673 ms, vla.cpp F16 5,627 ms, vla.cpp Q5_0 2,040 ms">
+<p class="chart-cap"><b>Time for one 50-action chunk</b>, same phone, same inputs · lower is better</p>
+<div class="row mojo"><p class="lab">Mojo + AdrenoBLAS recipes</p><div class="track"><div class="fill" style="width:44px"></div><p class="val">527 ms</p></div></div>
+<div class="row port"><p class="lab">Mojo, portable fp32 kernels</p><div class="track"><div class="fill" style="width:307px"></div><p class="val">3,673 ms</p></div></div>
+<div class="row"><p class="lab">vla.cpp, F16 weights</p><div class="track"><div class="fill" style="width:470px"></div><p class="val">5,627 ms</p></div></div>
+<div class="row quant"><p class="lab">vla.cpp, Q5_0 weights</p><div class="track"><div class="fill" style="width:170px"></div><p class="val">2,040 ms <span class="soft">· actions off by 0.23</span></p></div></div>
+<p class="chart-foot">vla.cpp: the open-source π0 runner, on Qualcomm’s llama.cpp OpenCL branch + kernel library</p>
+</div>
+<div class="hero">
+<p class="hero-num">527 ms</p>
+<p class="hero-tag">per 50-action chunk, all on the GPU</p>
+<ul>
+<li><b>7.0x</b> faster than the same model on portable Mojo kernels</li>
+<li><b>10.7x</b> faster than vla.cpp with F16 weights</li>
+<li>Actions within <b>0.0026</b> of PyTorch’s</li>
+</ul>
+</div>
+</div>
+<div class="cards">
+<div class="card">
+<h3>Where the 527 ms goes</h3>
+<div class="stack" aria-label="Vision about 90 ms, prefix about 295 ms, 10 denoising steps about 150 ms"><div class="seg v"></div><div class="seg p"></div><div class="seg s"></div></div>
+<div class="stage-row"><div class="key v"></div><div class="stage-txt"><p class="stage-name">Vision</p><p>SigLIP over 3 cameras</p></div><p class="stage-ms">~90 ms</p></div>
+<div class="stage-row"><div class="key p"></div><div class="stage-txt"><p class="stage-name">Prefix</p><p>Gemma 2B over 816 tokens</p></div><p class="stage-ms">~295 ms</p></div>
+<div class="stage-row"><div class="key s"></div><div class="stage-txt"><p class="stage-name">10 denoising steps</p><p>the 300M action expert</p></div><p class="stage-ms">~150 ms</p></div>
+</div>
+<div class="card">
+<h3>AdrenoBLAS recipes, in Mojo</h3>
+<ul>
+<li>fp16 weights pre-tiled for the matrix units</li>
+<li>GEMM shapes fixed at compile time</li>
+<li>fp32 accumulation through shared memory</li>
+<li>Bias, GELU and residual fused into each GEMM</li>
+<li>One-pass attention for the vision encoder</li>
+</ul>
+<p class="card-note">Written and checked in one day.</p>
+</div>
+<div class="card npu">
+<h3>The GPU beats the NPU here</h3>
+<p class="npu-big">295 ms vs 370 ms</p>
+<p>Gemma 2B’s prefix: Mojo on the Adreno matrix units vs the Hexagon NPU (fp16)</p>
+<ul>
+<li>A VLA prefix is compute-bound: 816 tokens at once</li>
+<li>NPU prefix + Mojo GPU: 604–640 ms</li>
+<li>Next: NPU and GPU on alternate chunks</li>
+</ul>
+</div>
+</div>
+<aside>Measured 2026-12-16 on one Qualcomm Device Cloud SM8975 reference phone (Adreno 850, Hexagon V85, Android, stock driver), every run starting with the GPU at 34–40 °C and nothing else running. Model: lerobot/pi0_base (π0, 3.3B parameters: SigLIP So400m, Gemma 2B, 300M action expert), real weights; one fixed example: 3 camera images, a 15-token instruction (816 prefix rows, 783 valid), robot state and fixed noise; 10 flow-matching steps; a chunk of 50 actions. Accuracy: the action chunk against PyTorch’s fp32 reference, max abs error, largest value 1.15. Mojo + AdrenoBLAS recipes (mojo-adreno pi0/model85.mojo, commit 9377e77): chunks 528.0 / 527.4 / 528.6 ms in one session and 521.8–530.9 ms in another; stages timed one at a time: vision 82–94 ms, prefix 290–298 ms, 10 steps 149–152 ms; actions within 2.6e-3. Mojo portable fp32 kernels (pi0/model.mojo, same phone): vision 398 ms, prefix 2,568 ms, steps 716 ms, chunk 3,673 ms, actions within 9.9e-6. vla.cpp (VinRobotics, open source) built unchanged on qualcomm/llama.cpp 827398b (OpenCL backend) with Qualcomm’s libadreno-opencl-kernels.so, no CPU fallback: F16 weights 5,627–5,640 ms (vision 969 ms), actions within 4.1e-4; Q5_0 weights for vision and prefix 2,039–2,042 ms, actions off by 0.228; the kernel library made no difference to either. Hexagon NPU: the Gemma 2B prefix as six fp16 graphs through QNN 2.52 (HTP): 370–379 ms on its own; with Mojo running vision and the 10 steps on the GPU, a chunk took 604–640 ms (NPU 362–386 ms), actions within 8.5e-3. “Next” is not built yet: with the NPU working on one chunk’s prefix while the GPU runs another chunk’s vision and steps, we estimate a chunk every ~390 ms, with each chunk still taking ~620 ms.</aside>
+</section>
