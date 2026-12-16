@@ -1177,6 +1177,12 @@ struct Llama3(Movable):
                 self.layer_q(l, n, rows, xr, qkvr, attr, pscores, qp)
                 continue
             self.layer_u(l, 0, n, rows, xr, xnr, qkvr, attr, gur, actr, yr, pscores)
+        if self.k850 and self.kv16:  # layer_k writes K and V to kc, vc only; decode's attention reads kh, vh
+            var total = n * self.KVH * self.HD
+            for l in range(self.L):
+                ctx.enqueue_function[lg.kv_half](self.kc[l], self.vc[l], self.kh[l], self.vh[l], Int32(total),
+                                                 grid_dim=groups(total // 4, 256), block_dim=256)
+            self.tick("kv_half")
         ctx.enqueue_copy(self.x, xr.create_sub_buffer[DType.float32]((n - 1) * D, D))  # the last prompt row
         self.head()
         self.tick("head")

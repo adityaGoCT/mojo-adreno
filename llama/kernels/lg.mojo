@@ -151,6 +151,16 @@ def rope_d[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, kh: F16, vh:
     _rope[HD](qkv, cos, sin, kc, vc, kh, vh, Int(pos[0]), h, kvh, stride, scale)
 
 
+def kv_half(kc: F32, vc: F32, kh: F16, vh: F16, total: Int32):
+    """kh, vh = fp16 copies of the first `total` floats of the K and V caches (same [position][kvh HD] layout), four a
+    thread (total: a multiple of 4). For a prompt whose K and V only went to kc, vc (the Adreno 850 path,
+    Llama3.layer_k): decode's attention reads kh, vh (attn_split16), as rope and rope_pack write them on the other paths."""
+    var i = global_idx.x * 4
+    if i < Int(total):
+        kh.store(i, kc.load[width=4](i).cast[DType.float16]())
+        vh.store(i, vc.load[width=4](i).cast[DType.float16]())
+
+
 @always_inline
 def _rope[HD: Int](qkv: F32, cos: F32, sin: F32, kc: F32, vc: F32, kh: F16, vh: F16, p0: Int, h: Int32, kvh: Int32,
                    stride: Int32, scale: Float32):
