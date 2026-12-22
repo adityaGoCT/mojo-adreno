@@ -8,6 +8,10 @@
 #     GEMMA4_EOS=1,106        stop after one of these tokens
 #     GEMMA4_PREFILL=1        the prompt in batches (Gemma4.prefill); otherwise a token at a time
 #     GEMMA4_GEMM=q           the batches' projections on fp16 cooperative matrices (lfm2/kernels/lkh.mojo's gemm_hq)
+#     GEMMA4_PREFILL_REPS=<r> before the run: a warm-up prefill, then r timed ones
+#     GEMMA4_PROFILE=1        those r wait after each kind of launch: the time per kind, summed over them
+#     GEMMA4_WHOLE=0          with LKH_850=1: the prompt in batches of 512 rows (default: up to 4,096 rows in one piece on
+#                             fused kernels, model.mojo's prefill_w)
 #     GEMMA4_PRUNE=0          every prompt row through the KV-shared layers (default: the last row only, as llama.cpp)
 #     GEMMA4_GEMV=g4k         decode's int4 matrix-vector products a row a workgroup (default: g4k.gemv_r's lanes a row)
 #     GEMMA4_DATTN=old        decode attention on g4k.attn_scores / attn_values (default: dattn_split, chunks of
@@ -69,11 +73,28 @@ def main() raises:
     if logits_path:
         out = open(logits_path, "w")
 
+    var reps = Int(getenv("GEMMA4_PREFILL_REPS", "0"))
+    if prefill and reps > 0:  # a warm-up (pipelines are created at their first launch), then reps timed prefills
+        var prof = model.prof
+        model.prof = False
+        model.prompt(prompt)
+        ctx.synchronize()
+        model.prof = prof
+        for r in range(reps):
+            var tr = now_ms()
+            model.mark = tr
+            model.prompt(prompt)
+            ctx.enqueue_copy(tok.unsafe_ptr(), model.tok)
+            ctx.synchronize()
+            print("prefill run", r, ":", round(now_ms() - tr, 1), "ms, token", tok[0])
+        if prof:
+            model.report()
+        model.prof = False
     var t0 = now_ms()
-    model.upload(0, prompt)
     if prefill:
-        model.prefill(0, P)
+        model.prompt(prompt)
     else:
+        model.upload(0, prompt)
         for p in range(P):
             model.step(p)
     ctx.enqueue_copy(tok.unsafe_ptr(), model.tok)

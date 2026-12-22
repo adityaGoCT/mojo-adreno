@@ -14,9 +14,12 @@
 #     LLAMA_FUSE=0              LLAMA_GEMM=q without the fused glue (each projection packed, multiplied, summed alone)
 #     LLAMA_NORM=row            the fused path's norms a row a workgroup (lg.rmsnorm_pack) instead of tiled
 #     LLAMA_CH=2048             the fused path's products in K chunks of 2048 instead of 1024 (faster, less accurate)
-#     LLAMA_QKV=0|21|22|42      LLAMA_GEMM=k: q|k|v without the RoPE epilogue (0), or its tiling (subgroups WM WN)
-#     LLAMA_ADD=41|14|42        LLAMA_GEMM=k: o's and down's tiling (default: 4 x 1 up to 512 rows, 1 x 4 beyond)
-#     LLAMA_GU=1|2              LLAMA_GEMM=k: gate|up's subgroup rows a workgroup (default 2)
+#     LLAMA_QKV=0|11|12|21|22|42  LLAMA_GEMM=k: q|k|v without the RoPE epilogue (0), or its tiling (subgroups WM WN)
+#     LLAMA_ADD=11|12|14|21|41|42  LLAMA_GEMM=k: o's and down's tiling
+#     LLAMA_GU=1|2|4            LLAMA_GEMM=k: gate|up's subgroup rows a workgroup
+#                               (the default for all three: lfm2/kernels/k850_table.mojo, measured by tuner/fused.py)
+#     LLAMA_PCH=<rows>          prompts longer than this in chunks of it (default: 512; with LLAMA_GEMM=k up to 4,096
+#                               rows run in one piece, on the fused kernels, and longer ones in chunks of 512)
 #     LLAMA_FA=2                LLAMA_GEMM=k: flash attention in two passes (l85.fa) instead of one (l85.fa1)
 #     LLAMA_PREFILL_REPS=<r>    before the run: a warm-up prefill, then r timed prefills (and the best of them)
 #     LLAMA_PATTN=lg            the prompt's attention on lg.mojo's first packed kernels (default: p_scores_t,
@@ -61,8 +64,6 @@ def main() raises:
     model.fuse = getenv("LLAMA_FUSE") != "0"
     model.norm_tiled = getenv("LLAMA_NORM") != "row"
     model.ch2 = getenv("LLAMA_CH") == "2048"
-    model.k850 = getenv("LLAMA_GEMM") == "k"
-    model.qkvt = Int(getenv("LLAMA_QKV", "22"))
     if model.k850 and getenv("LLAMA_REG") != "0":
         var t_pan = now_ms()
         model.make_panels()

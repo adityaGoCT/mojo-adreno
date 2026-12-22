@@ -18,6 +18,7 @@ import gemv
 import gemv_add
 import gemv_add_q4
 import gemv_q4
+import k850_table
 import lg
 import lk
 import lkh
@@ -25,6 +26,7 @@ import p_gemm
 import p_gemm_q4
 
 comptime GCH = 1024  # lkh's K chunks, as llama/model.mojo (2048 flipped Llama 3.2 1B's near-tied first token)
+comptime WHOLE = 4096  # LLAMA_GEMM=k: the longest prompt run in one piece (the longest measured)
 
 
 def groups(n: Int, per: Int) -> Int:
@@ -79,9 +81,12 @@ struct Llama3(Movable):
     var fa: List[DeviceBuffer[DType.float16]]  # LLAMA_GEMM=k's prompt q, k and v^T tiles (l85)
     var xb: DeviceBuffer[DType.float16]  # LLAMA_GEMM=k: silu(gate) up packed for down (gate|up reads xa)
     var ss: DeviceBuffer[DType.float32]  # LLAMA_GEMM=k: the residual epilogues' sums of squares, D / 64 a row
-    var qkvt: Int  # LLAMA_QKV: q|k|v with the RoPE epilogue, tiling 21 / 22 / 42 (WM WN); 0: unfused
-    var addt: Int  # LLAMA_ADD: o's and down's tiling (subgroups WM WN), 41 / 14 / 42; 0: by the prompt's rows
-    var gut: Int  # LLAMA_GU: gate|up's subgroup rows a workgroup, 1 or 2
+    # LLAMA_GEMM=k's tilings (subgroups WM WN a workgroup): k850_table's for the prompt's length, picked in prefill(),
+    # unless the environment forces one
+    var qkvt: Int  # LLAMA_QKV: q|k|v with the RoPE epilogue; 0: unfused; -1: the table's
+    var addt: Int  # LLAMA_ADD: o's and down's; 0: the table's
+    var gut: Int  # LLAMA_GU: gate|up's subgroup rows WM; 0: the table's
+    var tiles: List[Int]  # this prompt's: o, down, q|k|v, gate|up
     var fa1: Bool  # the prompt's attention in one pass (l85.fa1; LLAMA_FA=2: l85.fa, two passes)
     var reg: Bool  # LLAMA_GEMM=k's products with the int4 weights dequantized in registers, from panels (LLAMA_REG=0: off)
     var pw: Dict[String, DeviceBuffer[DType.uint32]]  # lkh.repack_q4's panels of the projections (reg)
@@ -95,6 +100,7 @@ struct Llama3(Movable):
     var dpos: DeviceBuffer[DType.int32]
     var tokd: DeviceBuffer[DType.int32]  # a step's greedy token (g4k.argmax of the logits)
     var pch: Int  # the prompt's rows at a time (LLAMA_PCH, default 512): longer prompts go in chunks (prefill_chunks)
+    var whole: Int  # LLAMA_GEMM=k without LLAMA_PCH: prompts up to this many rows run in one piece (layer_k)
     var split: Bool  # decode attention split over positions (lg.attn_split + attn_merge; LLAMA_ATTN=old: scores, values)
     var po: DeviceBuffer[DType.float32]  # attn_split's per-chunk outputs [H][CAP / 64][HD]
     var pml: DeviceBuffer[DType.float32]  # and their (max, sum)
@@ -169,14 +175,18 @@ struct Llama3(Movable):
         var kmax = max(D, self.F, self.H * self.HD)
         var nmax = max(groups(D, GCH) * max(self.QKV, 2 * self.F), groups(max(self.F, self.H * self.HD), GCH) * D)
         self.pch = max(128, Int(getenv("LLAMA_PCH", "512")) // 128 * 128)
-        var prow = min(self.CAP, self.pch)  # the prompt's rows at a time
+        self.k850 = getenv("LLAMA_GEMM") == "k"
+        self.whole = self.pch
+        if self.k850 and not getenv("LLAMA_PCH"):
+            self.whole = max(self.pch, min(self.CAP, WHOLE))
+        var prow = min(self.CAP, self.whole)  # the prompt's rows at a time
         self.xa = ctx.enqueue_create_buffer[DType.float16](prow * kmax if gemmq else 1)
-        self.part = ctx.enqueue_create_buffer[DType.float16](prow * nmax if gemmq else 1)
+        self.part = ctx.enqueue_create_buffer[DType.float16](
+            max(min(self.CAP, self.pch) * nmax, prow * self.QKV) if gemmq else 1)
         self.nsc = ctx.enqueue_create_buffer[DType.float32](self.CAP)
         self.fuse = True
         self.norm_tiled = True
         self.ch2 = False
-        self.k850 = False
         self.prof = False
         self.times = Dict[String, Float64]()
         self.mark = 0
@@ -184,9 +194,10 @@ struct Llama3(Movable):
         self.xb = ctx.enqueue_create_buffer[DType.float16](prow * kmax if gemmq else 1)
         self.ss = ctx.enqueue_create_buffer[DType.float32](self.CAP * (D // 64))
         self.reg = False
-        self.qkvt = 22
+        self.qkvt = Int(getenv("LLAMA_QKV", "-1"))
         self.addt = Int(getenv("LLAMA_ADD", "0"))
-        self.gut = Int(getenv("LLAMA_GU", "2"))
+        self.gut = Int(getenv("LLAMA_GU", "0"))
+        self.tiles = [21, 21, 22, 22]
         self.fa1 = getenv("LLAMA_FA") != "2"
         self.pw = Dict[String, DeviceBuffer[DType.uint32]]()
         self.ps = Dict[String, DeviceBuffer[DType.float16]]()
@@ -835,7 +846,7 @@ struct Llama3(Movable):
             self.attention_fa(l, rows, qkvr, Float32(1.0 / sqrt(Float64(self.HD))))
         var wo = p + "wo"
         if self.reg:
-            self.add_reg(wo, self.xa, D, H * self.HD, n, rows, xr)
+            self.add_reg(self.tiles[0], wo, self.xa, D, H * self.HD, n, rows, xr)
         elif w4:
             ctx.enqueue_function[lkh.gemm_k_add[4, 1, 64, 1, True]](
                 self.xa, self.words[wo + ".q"], self.halves[wo + ".s"], xr, self.ss, Int32(D), Int32(H * self.HD),
@@ -847,14 +858,12 @@ struct Llama3(Movable):
         self.tick("o + add")
         self.norm_ss(xr, p + "mlp_norm", rows)
         var wgu = p + "wgu"
-        if self.reg and self.gut == 1:
-            ctx.enqueue_function[lkh.gemm_k_swiglu[1, 32, 1, True, REG=True, PANEL=True]](
-                self.xa, self.pw[wgu], self.ps[wgu], xb32, Int32(self.F), Int32(D),
-                grid_dim=Dim(self.F // 64, rows // 64), block_dim=128)
+        if self.reg and self.tiles[3] == 12:
+            self.glu_t[1](wgu, xb32, rows)
+        elif self.reg and self.tiles[3] == 42:
+            self.glu_t[4](wgu, xb32, rows)
         elif self.reg:
-            ctx.enqueue_function[lkh.gemm_k_swiglu[2, 32, 1, True, REG=True, PANEL=True]](
-                self.xa, self.pw[wgu], self.ps[wgu], xb32, Int32(self.F), Int32(D),
-                grid_dim=Dim(self.F // 64, rows // 128), block_dim=256)
+            self.glu_t[2](wgu, xb32, rows)
         else:
             ctx.enqueue_function[lkh.gemm_k_swiglu[2, 64, 1, True]](
                 self.xa, self.words[wgu + ".q"], self.halves[wgu + ".s"], xb32, Int32(self.F), Int32(D),
@@ -862,7 +871,7 @@ struct Llama3(Movable):
         self.tick("gate/up + swiglu")
         var wd = p + "wdown"
         if self.reg:
-            self.add_reg(wd, self.xb, D, self.F, n, rows, xr)
+            self.add_reg(self.tiles[1], wd, self.xb, D, self.F, n, rows, xr)
         elif w4:
             ctx.enqueue_function[lkh.gemm_k_add[4, 1, 128, 1, True]](
                 self.xb, self.words[wd + ".q"], self.halves[wd + ".s"], xr, self.ss, Int32(D), Int32(self.F),
@@ -873,44 +882,61 @@ struct Llama3(Movable):
                 Int32(n), grid_dim=Dim(D // 64, rows // 128), block_dim=128)
         self.tick("down + add")
 
+    def pick_tiles(mut self, rows: Int) raises:
+        """layer_k's tilings for `rows` padded prompt rows: the forced ones where they divide the shapes, else
+        k850_table's (tuner/fused.py measured them)."""
+        var D = self.D
+        var o = k850_table.tile(k850_table.ADD, D, self.H * self.HD, rows)
+        var down = k850_table.tile(k850_table.ADD, D, self.F, rows)
+        if self.addt != 0 and k850_table.fits(self.addt, D, rows):
+            o = self.addt
+            down = self.addt
+        var qkv = k850_table.tile(k850_table.ROPE, self.QKV, D, rows)
+        if self.qkvt > 0 and k850_table.fits(self.qkvt, self.QKV, rows):
+            qkv = self.qkvt
+        var gu = k850_table.tile(k850_table.GLU, 2 * self.F, D, rows)
+        if self.gut > 0 and k850_table.fits(self.gut * 10 + 2, 2 * self.F, rows):
+            gu = self.gut * 10 + 2
+        self.tiles = [o, down, qkv, gu]
+
     def qkv_rope[HD: Int](self, l: Int, wq: String, rows: Int, qt32: DeviceBuffer[DType.uint32],
                           kt32: DeviceBuffer[DType.uint32], vt32: DeviceBuffer[DType.uint32], scale: Float32) raises:
-        """lkh.gemm_k_rope for head dim HD, tiling self.qkvt (subgroups WM WN)."""
-        var ctx = self.ctx
-        var H = self.H
-        var cs = self.floats["rope.cos"]
-        var sn = self.floats["rope.sin"]
-        var ncol = (H + 2 * self.KVH) * HD
-        var w4 = rows % 256 == 0
-        var a = (Int32(H), Int32(self.KVH), Int32(self.D), Int32(rows))
-        if self.qkvt == 42 and w4:
-            ctx.enqueue_function[lkh.gemm_k_rope[4, 2, 32, HD=HD]](
-                self.xa, self.pw[wq], self.ps[wq], qt32, kt32, vt32, self.kc[l], self.vc[l], cs, sn, a[0], a[1], a[2],
-                a[3], scale, grid_dim=Dim(ncol // 128, rows // 256), block_dim=512)
-        elif self.qkvt == 22 or self.qkvt == 42:
-            ctx.enqueue_function[lkh.gemm_k_rope[2, 2, 32, HD=HD]](
-                self.xa, self.pw[wq], self.ps[wq], qt32, kt32, vt32, self.kc[l], self.vc[l], cs, sn, a[0], a[1], a[2],
-                a[3], scale, grid_dim=Dim(ncol // 128, rows // 128), block_dim=256)
+        """lkh.gemm_k_rope for head dim HD on this prompt's tiling."""
+        var t = self.tiles[2]
+        if t == 11:
+            self.rope_t[HD, 1, 1](l, wq, rows, qt32, kt32, vt32, scale)
+        elif t == 12:
+            self.rope_t[HD, 1, 2](l, wq, rows, qt32, kt32, vt32, scale)
+        elif t == 21:
+            self.rope_t[HD, 2, 1](l, wq, rows, qt32, kt32, vt32, scale)
+        elif t == 42:
+            self.rope_t[HD, 4, 2](l, wq, rows, qt32, kt32, vt32, scale)
         else:
-            ctx.enqueue_function[lkh.gemm_k_rope[2, 1, 32, HD=HD]](
-                self.xa, self.pw[wq], self.ps[wq], qt32, kt32, vt32, self.kc[l], self.vc[l], cs, sn, a[0], a[1], a[2],
-                a[3], scale, grid_dim=Dim(ncol // 64, rows // 128), block_dim=128)
+            self.rope_t[HD, 2, 2](l, wq, rows, qt32, kt32, vt32, scale)
 
-    def add_reg(self, name: String, x: DeviceBuffer[DType.float16], d: Int, k: Int, n: Int, rows: Int,
+    def rope_t[HD: Int, WM: Int, WN: Int](self, l: Int, wq: String, rows: Int, qt32: DeviceBuffer[DType.uint32],
+                                          kt32: DeviceBuffer[DType.uint32], vt32: DeviceBuffer[DType.uint32],
+                                          scale: Float32) raises:
+        self.ctx.enqueue_function[lkh.gemm_k_rope[WM, WN, 32, HD=HD]](
+            self.xa, self.pw[wq], self.ps[wq], qt32, kt32, vt32, self.kc[l], self.vc[l], self.floats["rope.cos"],
+            self.floats["rope.sin"], Int32(self.H), Int32(self.KVH), Int32(self.D), Int32(rows), scale,
+            grid_dim=Dim(self.QKV // (64 * WN), rows // (64 * WM)), block_dim=64 * WM * WN)
+
+    def glu_t[WM: Int](self, name: String, xo: DeviceBuffer[DType.uint32], rows: Int) raises:
+        self.ctx.enqueue_function[lkh.gemm_k_swiglu[WM, 32, 1, True, REG=True, PANEL=True]](
+            self.xa, self.pw[name], self.ps[name], xo, Int32(self.F), Int32(self.D),
+            grid_dim=Dim(self.F // 64, rows // (64 * WM)), block_dim=128 * WM)
+
+    def add_reg(self, t: Int, name: String, x: DeviceBuffer[DType.float16], d: Int, k: Int, n: Int, rows: Int,
                 xr: DeviceBuffer[DType.float32]) raises:
-        """xr += x W^T (the residual epilogue) with W's panels dequantized in registers. The tiling follows the rows:
-        tall workgroups (4 x 1) up to 512 rows, wide ones (1 x 4) for longer prompts, where 4 x 1 falls to a third of
-        its rate. 2 x 2 and 2 x 4 give wrong sums with this epilogue on the 850 (driver E17.52.10.04; with B from
-        shared memory 2 x 2 is right)."""
-        var w4 = rows % 256 == 0
-        var t = self.addt
-        if t == 0:
-            t = 41 if rows <= 512 else 14
-        if (t == 41 or t == 42) and not w4:
-            t = 14 if rows > 512 else 21
-        if d % 256 != 0 and t == 14:
-            t = 21
-        if t == 14:
+        """xr += x W^T (the residual epilogue) with W's panels dequantized in registers, on tiling t. Not 2 x 2 or
+        2 x 4: with this epilogue they give wrong sums on the 850 (driver E17.52.10.04; with B from shared memory
+        2 x 2 is right)."""
+        if t == 11:
+            self.add_t[1, 1](name, x, d, k, n, rows, xr)
+        elif t == 12:
+            self.add_t[1, 2](name, x, d, k, n, rows, xr)
+        elif t == 14:
             self.add_t[1, 4](name, x, d, k, n, rows, xr)
         elif t == 42:
             self.add_t[4, 2](name, x, d, k, n, rows, xr)
@@ -1166,9 +1192,11 @@ struct Llama3(Movable):
         var rows = groups(n, 128) * 128
         if rows > self.CAP:
             raise Error("prefill: " + String(rows) + " padded prompt rows > " + String(self.CAP))
-        if rows > self.pch:
+        if rows > (self.whole if self.k850 else self.pch):
             self.prefill_chunks(tokens)
             return
+        if self.k850:
+            self.pick_tiles(rows)
         var xr = ctx.enqueue_create_buffer[DType.float32](rows * D)
         var u = 0 if self.k850 else rows  # layer_k needs none of these (qkvr only without the RoPE epilogue)
         var xnr = ctx.enqueue_create_buffer[DType.float32](max(1, u * D))

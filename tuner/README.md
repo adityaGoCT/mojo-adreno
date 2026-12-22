@@ -118,3 +118,28 @@ kernel everywhere. The two builds alternate, each run after the phone cooled und
 The tuned build also passes the 16-step MLX check (all greedy tokens, logits within 0.011). Decode
 is unchanged, because it does not use this kernel. The projections gain 1.04–1.30× each; the rest of
 the prefill (attention, norms) is untouched, so the whole prompt gains about 1.08×.
+
+## The Adreno 850's fused products (`fused.py`)
+
+On the Adreno 850 a prefill runs products fused with what follows them (the residual add, RoPE, the gated activation).
+What is left to choose is the tiling: how many 64 × 64 tiles a workgroup takes down (WM) and across (WN). That is at
+most eight candidates a product, so `fused.py` times all of them and needs no cost model:
+
+```bash
+python3 tuner/fused.py run --model llama3b     # or gemma4e2b: about 90 s on the phone; repeat for more rounds
+python3 tuner/fused.py table                   # all kept runs -> devices/fused-<device>.json, lfm2/kernels/k850_table.mojo
+python3 tuner/fused.py report --device SM8975-E17.52.10.04    # every tiling's time over the reference's
+```
+
+- **`fused_bench.mojo`** runs the models' own kernels at eleven prompt lengths. Every tiling does the same arithmetic, so
+  its output must equal the reference tiling's bit for bit, or it is out at every length. The reference is checked
+  against the fp32 kernel (within 1.3% of the largest output).
+- **Times** are ratios to the reference in the same round, over four copies of the weights, so heat and the cache do not
+  favour one. Each length starts once the GPU is at or below 50 °C. Choices within 1.5% keep the shorter length's tiling.
+- **The table** is one Mojo file for both models. `k850_table.tile(kind, n, k, rows)` takes the nearest entry whose
+  tiling divides the shape, so other sizes (Llama 3.2 1B) work too, with a less exact choice.
+- **On SM8975, driver E17.52.10.04** (two or three runs a model): 1 × 4 is best for Llama's o and down nearly
+  everywhere, 2 × 2 for gate/up. In Gemma 4 E2B, one row of tiles a head is best for q/k/v at every length; o and down
+  prefer one or two tiles down, and the choice matters most in long prompts (30% between the best tiling of down and
+  the reference at 4,096).
+

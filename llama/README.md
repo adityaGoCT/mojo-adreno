@@ -392,7 +392,7 @@ brought most of the avoidable part back:
 
 - **The o and down tiling follows the prompt's rows.** Both ran a 4 x 1 workgroup (four subgroup rows), the best at 512
   rows. With more rows its rate falls: at 4,096 down ran at 6 TFLOP/s and o at 8. A 1 x 4 workgroup (four subgroup
-  columns) holds 14 and 13 there. `add_reg` takes 4 x 1 up to 512 rows and 1 x 4 beyond (`LLAMA_ADD=41|14|42` forces one).
+  columns) holds 14 and 13 there. All the products now take their tilings from a measured table (below).
 - **Flash attention in one pass** (`l85.fa1`; `LLAMA_FA=2` runs the two-pass `l85.fa`). The two-pass kernel computes
   Q K^T twice: once for the softmax's row maximum and sum, once for P V. `fa1` keeps a running reference r per row, takes
   P = exp(S - r), and rescales the accumulated output only when a row's scores pass r. That is 16 tile products per
@@ -416,6 +416,14 @@ One 4,096-token prefill by kind of kernel (`LLAMA_PROFILE=1`, a warm run; ms):
 |---|---|---|---|---|---|---|---|---|
 | before | 960 | 718 | 468 | 283 | 282 | 107 | 51 | 2,870 |
 | now | 416 | 750 | 355 | 169 | 301 | 134 | 30 | 2,155 |
+
+**Tilings from a table.** [`tuner/fused.py`](../tuner/README.md#the-adreno-850s-fused-products-fusedpy) timed every
+tiling of the four products at eleven prompt lengths from 128 to 4,096 tokens, and `model3.pick_tiles` takes the fastest
+for the prompt at hand ([`k850_table.mojo`](../lfm2/kernels/k850_table.mojo)). A prompt of up to 4,096 tokens also runs
+in one piece by default, without `LLAMA_PCH`. Against the hand-written rule above, from 40 °C: 107 ms against 112 at 256
+tokens, 421 against 426 at 1,024, and the same within noise at 512, 2,048 and 4,096, where the rule already had the
+right tilings. The logits are bit-identical at all five lengths. `LLAMA_ADD=41|14|42`, `LLAMA_QKV=11|12|22|..` and
+`LLAMA_GU=1|2|4` force a tiling.
 
 **What still falls with length.** Attention's work grows with the square of the prompt, and a 4,096-token prefill heats
 the GPU to 71–76 °C, where the clock averages 1.33 GHz, not 1.45. At the matrix units' peak rate the products alone need

@@ -13,10 +13,13 @@ from std.ffi import OwnedDLHandle
 from std.math import sqrt
 from std.os import getenv
 from std.memory import bitcast
+from std.time import perf_counter_ns
 from max.gpu.host import DeviceBuffer, DeviceContext, Dim
 
 import g4k
 import g85
+import g85w
+import k850_table
 import lkh
 import lk850
 import p_gemm_q4
@@ -30,6 +33,7 @@ comptime PAD = 128  # positions past the context that a padded prefill batch tou
 # inside the product (gemm_hq: 2 x 1 subgroups, 128 rows x 64 columns a workgroup), K in chunks of GCH whose fp16
 # partial products are added in fp32 (sum_parts). The 840 rounds every partial sum of an fp16 product to fp16.
 comptime GCH = 2048
+comptime WHOLE = 4096  # the longest prompt prefill_w runs in one piece
 
 
 def groups(n: Int, per: Int) -> Int:
@@ -100,6 +104,9 @@ struct Gemma4(Movable):
     var ppg: DeviceBuffer[DType.float32]
     var ppa: DeviceBuffer[DType.float32]
     var pscores: DeviceBuffer[DType.float32]  # [PMAX rows, H, CAP + PAD keys]
+    var prof: Bool  # GEMMA4_PROFILE=1: prefill waits after each kind of launch and adds its time to times[kind]
+    var times: Dict[String, Float64]
+    var mark: Float64
     var gemmq: Bool  # GEMMA4_GEMM=q: prefill projections on lkh's fp16 cooperative matrices
     var shared0: Int  # the first layer that reads an earlier layer's K/V cache (L if none)
     var prune: Bool  # prefill runs layers shared0.. on the prompt's last row only (GEMMA4_PRUNE=0: on every row)
@@ -120,6 +127,13 @@ struct Gemma4(Movable):
     var gfa: Bool  # LKH_850=1 (LKH_GFA=0: off): the prompt's attention on fp16 matrix products (g85)
     var qh: DeviceBuffer[DType.float16]  # g85: the batch's q rows in fp16
     var ph: DeviceBuffer[DType.float16]  # g85: P in fp16, [row][head][CAP + PAD]
+    # LKH_850=1 with int4 weights, unless GEMMA4_WHOLE=0: a prompt of up to WHOLE rows from position 0 in one piece on
+    # g85w's fused kernels (prefill_w), from repack_q4's panels of the layers that run on every row
+    var fused: Bool
+    var wpan: lk850.Panels
+    var wb: List[DeviceBuffer[DType.float16]]  # prefill_w's buffers
+    var wrow: List[DeviceBuffer[DType.uint32]]  # upload_w's: the distinct tokens' embedding rows, per-layer rows
+    var wat: DeviceBuffer[DType.int32]  # and each position's row number
     var kh: Dict[Int, DeviceBuffer[DType.float16]]  # g85: each own-KV layer's K cache in fp16
     var vth: Dict[Int, DeviceBuffer[DType.float16]]  # g85: and its V cache transposed
 
@@ -127,6 +141,11 @@ struct Gemma4(Movable):
         """dir: export.py's manifest.txt, rope tables and convert's gemma4.bin; checkpoint: model.safetensors."""
         self.ctx = ctx
         self.pan = lk850.Panels()
+        self.wpan = lk850.Panels()
+        self.wb = List[DeviceBuffer[DType.float16]]()
+        self.wrow = List[DeviceBuffer[DType.uint32]]()
+        self.wat = ctx.enqueue_create_buffer[DType.int32](1)
+        self.fused = False
         self.checkpoint = checkpoint
         var lines = open(dir + "/manifest.txt", "r").read().splitlines()
         var head = lines[0].split(" ")
@@ -261,12 +280,17 @@ struct Gemma4(Movable):
                     self.kh[l] = ctx.enqueue_create_buffer[DType.float16](n)
                     self.vth[l] = ctx.enqueue_create_buffer[DType.float16](n)
         self.gemmq = False
+        self.prof = getenv("GEMMA4_PROFILE") == "1"
+        self.times = Dict[String, Float64]()
+        self.mark = 0
         var maxq = (self.H + 2 * self.KVH) * maxhd
         self.xa = ctx.enqueue_create_buffer[DType.float16](PMAX * max(D, maxf, self.H * maxhd))
         self.part = ctx.enqueue_create_buffer[DType.float16](PMAX * max(
             groups(D, GCH) * max(2 * maxf, self.L * PL, maxq), groups(max(maxf, self.H * maxhd), GCH) * D))
         self.load(dir)
         self.pan = lk850.make_panels[64](self.ctx, self.words, self.halves, dir + "/manifest.txt")
+        if lk850.on850() and getenv("GEMMA4_WHOLE") != "0":
+            self.make_wpan()
 
     def load(mut self, dir: String) raises:
         """gemma4.bin's tensors, as the manifest lists them ("<name> <offset> <bytes> <dtype> <shape>"), each in a
@@ -349,6 +373,18 @@ struct Gemma4(Movable):
             for j in range(W):
                 ps[i * W + j] = bitcast[DType.float32](UInt32(ph[j]) << 16)
         f.close()
+
+    def tick(mut self, kind: String) raises:
+        """GEMMA4_PROFILE=1: wait for the launches so far and add the time since the last tick to times[kind]."""
+        if self.prof:
+            self.ctx.synchronize()
+            var now = Float64(perf_counter_ns()) / 1e6
+            self.times[kind] = self.times.get(kind, 0.0) + now - self.mark
+            self.mark = now
+
+    def report(self) raises:
+        for e in self.times.items():
+            print("profile:", e.key, round(e.value, 1), "ms")
 
     def gemv(self, name: String, x: DeviceBuffer[DType.float32], y: DeviceBuffer[DType.float32], cols: Int,
              rows: Int) raises:
@@ -639,7 +675,7 @@ struct Gemma4(Movable):
                                                            Int64(n), Int64(k), grid_dim=Dim(n // 128, rows // 128),
                                                            block_dim=256)
 
-    def prefill(self, p0: Int, count: Int) raises:
+    def prefill(mut self, p0: Int, count: Int) raises:
         """Positions p0 .. p0 + count - 1 (rows uploaded) in batches of up to PMAX rows: each projection one matrix
         product on the matrix units, attention a workgroup per head and row over the KV cache (which the batch fills
         first). The last row's logits and argmax as step() leaves them.
@@ -652,6 +688,284 @@ struct Gemma4(Movable):
             var c = min(PMAX, count - c0)
             self.prefill_batch(p0 + c0, c, c0 + c == count)
             c0 += c
+
+    def make_wpan(mut self) raises:
+        """prefill_w's int4 panels (lkh.repack_q4; q's and k's rows with RoPE's pairs side by side), if it can run: int4
+        products with a scale per 64, KV-shared layers pruned, fp16 caches, D 1536 or 2560. By default for E2B only
+        (D 1536): GEMMA4_WHOLE=1 tries E4B, not run on a phone yet."""
+        if self.int8 or not self.prune or self.shared0 == self.L or not self.kv16:
+            return
+        if self.D != 1536 and not (self.D == 2560 and getenv("GEMMA4_WHOLE") == "1"):
+            return
+        var H = self.H
+        self.panel("ple_proj", self.L * PL, self.D, 0, 128)
+        for l in range(self.shared0):
+            var n = "l" + String(l) + "."
+            var hd = self.plan[l].hd
+            var f = self.plan[l].f
+            if self.plan[l].src != l or (hd != 256 and hd != 512):
+                return
+            self.panel(n + "qkv", (H + 2 * self.KVH) * hd, self.D, (H + self.KVH) * hd, hd)
+            self.panel(n + "o", self.D, H * hd, 0, hd)
+            self.panel(n + "gu", 2 * f, self.D, 0, hd)
+            self.panel(n + "down", self.D, f, 0, hd)
+            self.panel(n + "pg", PL, self.D, 0, hd)
+            self.panel(n + "pp", self.D, PL, 0, hd)
+        self.ctx.synchronize()
+        self.fused = True
+
+    def panel(mut self, name: String, n: Int, k: Int, perm: Int, hd: Int) raises:
+        if len(self.words[name + ".q"]) != n * k // 8 or len(self.halves[name + ".s"]) != n * k // 64:
+            raise Error("panel " + name + ": not int4 with a scale per 64")
+        var wp = self.ctx.enqueue_create_buffer[DType.uint32](n * k // 8)
+        var sp = self.ctx.enqueue_create_buffer[DType.float16](n * k // 64)
+        self.ctx.enqueue_function[lkh.repack_q4[4]](self.words[name + ".q"], self.halves[name + ".s"], wp, sp, Int32(n),
+                                                   Int32(k), Int32(perm), Int32(hd), grid_dim=groups(n * k // 32, 256),
+                                                   block_dim=256)
+        self.wpan.w[name] = wp
+        self.wpan.s[name] = sp
+
+    def mm_w(self, name: String, x: DeviceBuffer[DType.float16], y: DeviceBuffer[DType.float16], n: Int, k: Int,
+             M: Int) raises:
+        """y[M, n] (fp16 rows) = x W^T from the panels, on k850_table's tiling."""
+        var t = k850_table.tile(k850_table.MM, n, k, M)
+        if t == 11:
+            self.mm_t[1, 1](name, x, y, n, k, M)
+        elif t == 12:
+            self.mm_t[1, 2](name, x, y, n, k, M)
+        elif t == 14:
+            self.mm_t[1, 4](name, x, y, n, k, M)
+        elif t == 21:
+            self.mm_t[2, 1](name, x, y, n, k, M)
+        elif t == 24:
+            self.mm_t[2, 4](name, x, y, n, k, M)
+        elif t == 41:
+            self.mm_t[4, 1](name, x, y, n, k, M)
+        elif t == 42:
+            self.mm_t[4, 2](name, x, y, n, k, M)
+        else:
+            self.mm_t[2, 2](name, x, y, n, k, M)
+
+    def mm_t[WM: Int, WN: Int](self, name: String, x: DeviceBuffer[DType.float16], y: DeviceBuffer[DType.float16],
+                               n: Int, k: Int, M: Int) raises:
+        self.ctx.enqueue_function[lkh.gemm_k[WM, WN, 32, 1, True, 64, lkh.Q4, 8, True, True]](
+            x, self.wpan.w[name], self.wpan.s[name], y, Int32(n), Int32(k), Int32(M),
+            grid_dim=Dim(n // (64 * WN), M // (64 * WM)), block_dim=64 * WM * WN)
+
+    def gate_w(self, name: String, x: DeviceBuffer[DType.float16], ple: DeviceBuffer[DType.float16],
+               xo: DeviceBuffer[DType.uint32], l: Int, M: Int) raises:
+        """The per-layer gate, on k850_table's tiling."""
+        var t = k850_table.tile(k850_table.GATE, PL, self.D, M)
+        if t == 11:
+            self.gate_t[1, 1](name, x, ple, xo, l, M)
+        elif t == 12:
+            self.gate_t[1, 2](name, x, ple, xo, l, M)
+        elif t == 14:
+            self.gate_t[1, 4](name, x, ple, xo, l, M)
+        elif t == 21:
+            self.gate_t[2, 1](name, x, ple, xo, l, M)
+        elif t == 24:
+            self.gate_t[2, 4](name, x, ple, xo, l, M)
+        elif t == 41:
+            self.gate_t[4, 1](name, x, ple, xo, l, M)
+        elif t == 42:
+            self.gate_t[4, 2](name, x, ple, xo, l, M)
+        else:
+            self.gate_t[2, 2](name, x, ple, xo, l, M)
+
+    def gate_t[WM: Int, WN: Int](self, name: String, x: DeviceBuffer[DType.float16], ple: DeviceBuffer[DType.float16],
+                                 xo: DeviceBuffer[DType.uint32], l: Int, M: Int) raises:
+        self.ctx.enqueue_function[g85w.pleg_w[WM, WN]](
+            x, self.wpan.w[name], self.wpan.s[name], ple, xo, Int32(l), Int32(self.D), Int32(M),
+            grid_dim=Dim(4 // WN, M // (64 * WM)), block_dim=64 * WM * WN)
+
+    def glu_t[WM: Int](self, name: String, x: DeviceBuffer[DType.float16], xo: DeviceBuffer[DType.uint32], f: Int,
+                       M: Int) raises:
+        self.ctx.enqueue_function[lkh.gemm_k_swiglu[WM, 32, 1, True, REG=True, PANEL=True, GELU=True]](
+            x, self.wpan.w[name], self.wpan.s[name], xo, Int32(f), Int32(self.D),
+            grid_dim=Dim(f // 64, M // (64 * WM)), block_dim=128 * WM)
+
+    def qkv_t[WM: Int, HD: Int](self, l: Int, x: DeviceBuffer[DType.float16], q: DeviceBuffer[DType.uint32],
+                                k: DeviceBuffer[DType.uint32], v: DeviceBuffer[DType.uint32], M: Int) raises:
+        var n = "l" + String(l) + "."
+        var kc = self.k16[l].create_sub_buffer[DType.uint32](0, len(self.k16[l]) // 2)
+        var vc = self.v16[l].create_sub_buffer[DType.uint32](0, len(self.v16[l]) // 2)
+        self.ctx.enqueue_function[g85w.qkv_w[WM, HD]](
+            x, self.wpan.w[n + "qkv"], self.wpan.s[n + "qkv"], q, k, v, kc, vc, self.floats[n + "q_norm"],
+            self.floats[n + "k_norm"], self.rope_s if self.plan[l].sliding else self.rope_f, Int32(self.H),
+            Int32(self.KVH), Int32(self.D), Int32(M), grid_dim=Dim(self.H + 2 * self.KVH, M // (64 * WM)),
+            block_dim=WM * HD)
+
+    def norm_add_w[SCALE: Bool, NEXT: Bool](self, l: Int, norm: String, next: String, y: DeviceBuffer[DType.float16],
+                                            xa: DeviceBuffer[DType.uint32], M: Int) raises:
+        var n = "l" + String(l) + "."
+        if self.D == 1536:
+            self.ctx.enqueue_function[g85w.norm_add_w[3, SCALE, NEXT]](
+                self.px, y, self.floats[n + norm], self.floats[n + "scalar"], self.floats[next], xa, Int32(self.D),
+                grid_dim=M // 4, block_dim=256)
+        elif self.D == 2560:
+            self.ctx.enqueue_function[g85w.norm_add_w[5, SCALE, NEXT]](
+                self.px, y, self.floats[n + norm], self.floats[n + "scalar"], self.floats[next], xa, Int32(self.D),
+                grid_dim=M // 4, block_dim=256)
+        else:
+            raise Error("prefill_w: hidden size 1536 or 2560")
+
+    def upload_w(mut self, ids: List[Int]) raises:
+        """The rows the prompt's distinct tokens have in the checkpoint (bf16, two a word) to wrow: token rows [u][D] and
+        the first shared0 layers' per-layer rows [u][shared0][PL]; each position's row number to wat; and the last
+        token's own rows for step()'s kernels."""
+        var n = len(ids)
+        var D = self.D
+        var W = self.shared0 * PL
+        var seen = Dict[Int, Int]()
+        var uniq = List[Int]()
+        var at = List[Int32](length=n, fill=0)
+        for i in range(n):
+            if ids[i] < 0 or ids[i] >= self.V:
+                raise Error("token id out of range")
+            if ids[i] not in seen:
+                seen[ids[i]] = len(uniq)
+                uniq.append(ids[i])
+            at[i] = Int32(seen[ids[i]])
+        var u = len(uniq)
+        if len(self.wrow) == 0 or len(self.wrow[0]) < u * D // 2:
+            self.wrow = [self.ctx.enqueue_create_buffer[DType.uint32](u * D // 2),
+                         self.ctx.enqueue_create_buffer[DType.uint32](u * W // 2)]
+        if len(self.wat) < n:
+            self.wat = self.ctx.enqueue_create_buffer[DType.int32](n)
+        var eh = List[UInt8](unsafe_uninit_length=u * D * 2)
+        var ph = List[UInt8](unsafe_uninit_length=u * W * 2)
+        var f = open(self.checkpoint, "r")
+        for i in range(u):
+            _ = f.seek(self.embed_offset + uniq[i] * D * 2)
+            var a = f.read(Span(unsafe_ptr=eh.unsafe_ptr() + i * D * 2, length=D * 2))
+            _ = f.seek(self.ple_offset + uniq[i] * self.L * PL * 2)
+            var b = f.read(Span(unsafe_ptr=ph.unsafe_ptr() + i * W * 2, length=W * 2))
+            if a != D * 2 or b != W * 2:
+                raise Error("model.safetensors: short read")
+        f.close()
+        self.ctx.enqueue_copy(self.wrow[0].create_sub_buffer[DType.uint8](0, u * D * 2), eh.unsafe_ptr())
+        self.ctx.enqueue_copy(self.wrow[1].create_sub_buffer[DType.uint8](0, u * W * 2), ph.unsafe_ptr())
+        self.ctx.enqueue_copy(self.wat.create_sub_buffer[DType.int32](0, n), at.unsafe_ptr())
+        var xs = List[Float32](length=D, fill=0)
+        var ps = List[Float32](length=self.L * PL, fill=0)
+        self.rows([ids[n - 1]], xs, ps)
+        self.ctx.enqueue_copy(self.xin1, xs.unsafe_ptr())
+        self.ctx.enqueue_copy(self.raw1, ps.unsafe_ptr())
+        self.ctx.synchronize()
+        _ = eh^  # the copies read these until here (Mojo would free each after its last use)
+        _ = ph^
+        _ = at^
+        _ = xs^
+        _ = ps^
+
+    def prompt(mut self, ids: List[Int]) raises:
+        """The whole prompt from position 0: in one piece on the fused kernels where they apply, else in batches."""
+        if self.fused and self.gemmq and groups(len(ids), 128) * 128 <= min(WHOLE, self.CAP):
+            self.prefill_w(ids)
+            return
+        self.upload(0, ids)
+        self.tick("embedding rows")
+        self.prefill(0, len(ids))
+
+    def prefill_w(mut self, ids: List[Int]) raises:
+        """The prompt in one piece: layers 0 .. shared0 - 1 on every row, seven products a layer with g85w's epilogues,
+        then the KV-shared layers on the last row, as prefill() (pruned) does."""
+        var ctx = self.ctx
+        var n = len(ids)
+        var D = self.D
+        var H = self.H
+        var KVH = self.KVH
+        var M = groups(n, 128) * 128
+        var maxhd = 0
+        var maxf = 0
+        for l in range(self.shared0):
+            maxhd = max(maxhd, self.plan[l].hd)
+            maxf = max(maxf, self.plan[l].f)
+        if len(self.px) < M * D:
+            self.px = ctx.enqueue_create_buffer[DType.float32](M * D)
+        var kmax = max(max(D, maxf), H * maxhd)
+        if len(self.wb) == 0 or len(self.wb[0]) < M * kmax:
+            self.wb = [ctx.enqueue_create_buffer[DType.float16](M * kmax),  # a product's packed X
+                       ctx.enqueue_create_buffer[DType.float16](M * D),  # fp16 rows out
+                       ctx.enqueue_create_buffer[DType.float16](M * max(H * maxhd, maxf)),  # Q; then down's packed X
+                       ctx.enqueue_create_buffer[DType.float16](M * KVH * maxhd),  # K
+                       ctx.enqueue_create_buffer[DType.float16](M * KVH * maxhd),  # V^T
+                       ctx.enqueue_create_buffer[DType.float16](M * self.shared0 * PL)]  # per-layer inputs
+        var xa = self.wb[0]
+        var y = self.wb[1]
+        var xa32 = xa.create_sub_buffer[DType.uint32](0, len(xa) // 2)
+        var q32 = self.wb[2].create_sub_buffer[DType.uint32](0, len(self.wb[2]) // 2)
+        var k32 = self.wb[3].create_sub_buffer[DType.uint32](0, len(self.wb[3]) // 2)
+        var v32 = self.wb[4].create_sub_buffer[DType.uint32](0, len(self.wb[4]) // 2)
+        var ple = self.wb[5]
+        var ple32 = ple.create_sub_buffer[DType.uint32](0, len(ple) // 2)
+        self.upload_w(ids)
+        self.tick("embedding rows")
+        ctx.enqueue_function[g85w.embed_w](self.wrow[0], self.wat, self.px, xa32, Int32(D), Int32(n), Int32(M * D // 8),
+                                           Float32(sqrt(Float64(D))), grid_dim=groups(M * D // 8, 256), block_dim=256)
+        ctx.enqueue_function[g85w.ple_w[1]](xa, self.wpan.w["ple_proj"], self.wpan.s["ple_proj"], self.wrow[1], self.wat,
+                                            self.floats["ple_norm"], ple32, Int32(D), Int32(M), Int32(n),
+                                            Int32(self.shared0), Float32(1.0 / sqrt(Float64(D))),
+                                            grid_dim=Dim(self.shared0, M // 64), block_dim=256)
+        self.tick("per-layer inputs")
+        ctx.enqueue_function[g85w.norm_w](self.px, self.floats["l0.in_norm"], xa32, Int32(D), grid_dim=M // 4,
+                                          block_dim=256)
+        self.tick("norms")
+        for l in range(self.shared0):
+            var nm = "l" + String(l) + "."
+            var hd = self.plan[l].hd
+            var f = self.plan[l].f
+            if hd == 256:
+                if k850_table.tile(k850_table.HEAD, 10 * hd, D, M) == 24:
+                    self.qkv_t[2, 256](l, xa, q32, k32, v32, M)
+                else:
+                    self.qkv_t[1, 256](l, xa, q32, k32, v32, M)
+            else:
+                self.qkv_t[1, 512](l, xa, q32, k32, v32, M)
+            self.tick("q/k/v + norms, rope")
+            var a = (Int32(M), Int32(H // KVH), Int32(self.WIN if self.plan[l].sliding else 0), Int32(H))
+            if hd == 256:
+                ctx.enqueue_function[g85w.fa_w[256]](self.wb[2], self.wb[3], self.wb[4], xa32, a[0], a[1], a[2], a[3],
+                                                     grid_dim=Dim(H, M // 64), block_dim=256)
+            else:
+                ctx.enqueue_function[g85w.fa_w[512]](self.wb[2], self.wb[3], self.wb[4], xa32, a[0], a[1], a[2], a[3],
+                                                     grid_dim=Dim(2 * H, M // 64), block_dim=256)
+            self.tick("attention, sliding" if self.plan[l].sliding else "attention, full")
+            self.mm_w(nm + "o", xa, y, D, H * hd, M)
+            self.tick("o")
+            self.norm_add_w[False, True](l, "post_attn_norm", nm + "pre_ff_norm", y, xa32, M)
+            self.tick("norms")
+            var gt = k850_table.tile(k850_table.GLU, 2 * f, D, M)
+            var xb = self.wb[2]  # the attention is done with Q: gate|up writes down's X there
+            var xb32 = q32
+            if gt == 12:
+                self.glu_t[1](nm + "gu", xa, xb32, f, M)
+            elif gt == 42:
+                self.glu_t[4](nm + "gu", xa, xb32, f, M)
+            else:
+                self.glu_t[2](nm + "gu", xa, xb32, f, M)
+            self.tick("gate/up + gelu")
+            self.mm_w(nm + "down", xb, y, D, f, M)
+            self.tick("down")
+            self.norm_add_w[False, False](l, "post_ff_norm", nm + "post_ff_norm", y, xa32, M)
+            self.tick("norms")
+            self.gate_w(nm + "pg", xa, ple, q32, l, M)
+            self.mm_w(nm + "pp", self.wb[2], y, D, PL, M)
+            self.tick("per-layer gate")
+            self.norm_add_w[True, True](l, "ple_norm", "l" + String(l + 1) + ".in_norm", y, xa32, M)
+            self.tick("norms")
+        # the KV-shared layers for the last row alone, as a decode step runs them
+        var x1 = self.px.create_sub_buffer[DType.float32]((n - 1) * D, D)
+        self.gemv("ple_proj", self.xin1, self.proj, D, self.L * PL)
+        ctx.enqueue_function[g4k.ple_prep](self.proj, self.raw1, self.floats["ple_norm"], self.ple,
+                                           Float32(1.0 / sqrt(Float64(D))), grid_dim=self.L, block_dim=64)
+        ctx.enqueue_function[g4k.rmsnorm](x1, self.floats["l" + String(self.shared0) + ".in_norm"], self.xn, Int32(D),
+                                          grid_dim=1, block_dim=64)
+        for l in range(self.shared0, self.L):
+            self.layer(l, n - 1, x1, self.xn, self.ple)
+        self.head(self.xn)
+        self.tick("last row")
 
     def attention_h(self, l: Int, p0: Int, count: Int, R: Int, hd: Int, stride: Int, own: Bool, win: Int32) raises:
         """The batch's attention with g85's fp16 matrix products: q (and, for a layer with its own K/V, the caches) in
@@ -698,7 +1012,7 @@ struct Gemma4(Movable):
                                                       Int32(H), Int32(kcap), grid_dim=Dim(R // 64, H * 8),
                                                       block_dim=64)
 
-    def prefill_batch(self, p0: Int, count: Int, final: Bool) raises:
+    def prefill_batch(mut self, p0: Int, count: Int, final: Bool) raises:
         var ctx = self.ctx
         var D = self.D
         var H = self.H
@@ -712,8 +1026,10 @@ struct Gemma4(Movable):
         ctx.enqueue_function[g4k.p_ple_prep](self.pproj, raw, self.floats["ple_norm"], self.pple,
                                              Float32(1.0 / sqrt(Float64(D))), Int32(self.L),
                                              grid_dim=Dim(self.L, count), block_dim=64)
+        self.tick("per-layer inputs")
         ctx.enqueue_function[g4k.p_start](xin, self.px, self.floats["l0.in_norm"], self.pxn, Int32(D),
                                           grid_dim=count, block_dim=64)
+        self.tick("norms")
         for l in range(self.L):
             if self.prune and l == self.shared0:
                 if not final:
@@ -725,6 +1041,7 @@ struct Gemma4(Movable):
                 for k in range(l, self.L):
                     self.layer(k, p0 + last, x1, xn1, ple1)
                 self.head(xn1)
+                self.tick("last row")
                 return
             var n = "l" + String(l) + "."
             var hd = self.plan[l].hd
@@ -738,6 +1055,7 @@ struct Gemma4(Movable):
             var kc = self.kc[src]
             var vc = self.vc[src]
             self.gemm(n + "qkv", self.pxn, self.pqkv, stride, D, R)
+            self.tick("q/k/v")
             var table = self.rope_s if self.plan[l].sliding else self.rope_f
             ctx.enqueue_function[g4k.p_qk_norm_rope](self.pqkv, qn, kn, table, kc, vc, Int32(p0), Int32(H),
                                                      Int32(KVH), Int32(hd), Int32(stride),
@@ -748,6 +1066,7 @@ struct Gemma4(Movable):
                                                     grid_dim=groups(count * w, 64), block_dim=64)
                 ctx.enqueue_function[g4k.to_h_rows](vc, self.v16[l], Int32(p0 * w), Int32(count * w),
                                                     grid_dim=groups(count * w, 64), block_dim=64)
+            self.tick("q/k norm + rope")
             var win = Int32(self.WIN if self.plan[l].sliding else 0)
             var kcap = Int32(self.CAP + PAD)
             var nq = Int32(H // KVH)
@@ -774,22 +1093,31 @@ struct Gemma4(Movable):
                     ctx.enqueue_function[g4k.p_values_mma[512]](self.pscores, vc, self.patt, Int32(p0), win, nq,
                                                                 Int32(KVH), Int32(H), kcap,
                                                                 grid_dim=Dim(R // 64, H * 8), block_dim=64)
+            self.tick("attention, sliding" if self.plan[l].sliding else "attention, full")
             self.gemm(n + "o", self.patt, self.ptmp, D, H * hd, R)
+            self.tick("o")
             var sc = self.floats[n + "scalar"]
             ctx.enqueue_function[g4k.p_norm_add](self.px, self.ptmp, self.floats[n + "post_attn_norm"], sc,
                                                  self.floats[n + "pre_ff_norm"], self.pxn, Int32(D), Int32(2),
                                                  grid_dim=count, block_dim=64)
+            self.tick("norms")
             self.gemm(n + "gu", self.pxn, self.pgu, 2 * f, D, R)
+            self.tick("gate/up")
             ctx.enqueue_function[g4k.p_gelu_mul](self.pgu, self.pa, Int32(f), c, grid_dim=groups(count * f, 64),
                                                  block_dim=64)
+            self.tick("gelu")
             self.gemm(n + "down", self.pa, self.ptmp, D, f, R)
+            self.tick("down")
             ctx.enqueue_function[g4k.p_norm_add](self.px, self.ptmp, self.floats[n + "post_ff_norm"], sc, sc, self.pxn,
                                                  Int32(D), Int32(0), grid_dim=count, block_dim=64)
+            self.tick("norms")
             self.gemm(n + "pg", self.px, self.ppg, PL, D, R)
             ctx.enqueue_function[g4k.p_ple_gate_mul](self.ppg, self.pple, Int32(l * PL), self.ppa, c,
                                                      Int32(self.L), grid_dim=groups(count * PL, 64), block_dim=64)
             self.gemm(n + "pp", self.ppa, self.ptmp, D, PL, R)
+            self.tick("per-layer gate")
             var wn = self.floats["l" + String(l + 1) + ".in_norm"] if l + 1 < self.L else self.floats["final_norm"]
             ctx.enqueue_function[g4k.p_norm_add](self.px, self.ptmp, self.floats[n + "ple_norm"], sc, wn, self.pxn,
                                                  Int32(D), Int32(3), grid_dim=count, block_dim=64)
+            self.tick("norms")
         self.head(self.pxn.create_sub_buffer[DType.float32]((count - 1) * D, D))

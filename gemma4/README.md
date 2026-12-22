@@ -207,7 +207,55 @@ Checks, 16 greedy tokens and their logits:
   same int4 weights, its KL is 9.9e-4, against 2.7e-4 unpruned. The decode rows' KL on the same check is median
   7.5e-5, max 2.3e-3. The top-1 and top-10 match.
 
-E4B, and the Adreno 850's path (`LKH_850`), take the same code and are not yet measured.
+E4B takes the same code and is not yet measured. The Adreno 850 has its own section below.
+
+### On the Adreno 850's matrix units: the whole prompt in one piece (E2B)
+
+With `LKH_850=1 GEMMA4_GEMM=q`, a prompt of up to 4,096 tokens runs in one piece on fused kernels
+(`Gemma4.prefill_w`, [`kernels/g85w.mojo`](kernels/g85w.mojo)), not in batches of 512 rows with separate products and
+glue. `GEMMA4_WHOLE=0` brings the batches back. It is on for E2B; E4B needs `GEMMA4_WHOLE=1` and has not been run.
+
+| tokens | batches of 512 | in one piece | |
+|---|---|---|---|
+| 512 | 154 ms | **67 ms** (7,660 tokens/s) | 2.3× |
+| 1,024 | 313 ms | **128 ms** (8,020) | 2.5× |
+| 2,048 | 639 ms | **235 ms** (8,730) | 2.7× |
+| 4,096 | 1,363 ms | **472 ms** (8,670) | 2.9× |
+| 4,096, every token different | 1,383 ms | **516 ms** (7,940) | 2.7× |
+
+Qualcomm Device Cloud SM8975 (driver E17.52.10.04), int4, 2026-12-22. Each figure is the mean of prefills run three in
+a row from at most 40 °C, after a warm-up, and includes reading the prompt's embedding rows from the checkpoint. The
+4,096-token prompt has 876 different tokens; the last line's has 4,096, as `llama-bench`'s random prompts nearly do.
+Qualcomm's OpenCL branch of llama.cpp with their kernel library ran 4,096 tokens at 2,881 tokens/s on the same chip on
+2026-12-16 (a different phone and day), so this is 2.8 to 3.0× that.
+
+What changed, for each of the 15 layers that run on every row:
+- **q/k/v** (`qkv_w`): the product, the norm over each head, RoPE, the attention's tiles and decode's fp16 cache in one
+  kernel. A workgroup holds a whole head.
+- **Attention** (`fa_w`): flash attention in one pass, over the last 512 positions or all of them. Its Q Kᵀ takes four
+  tile products at a time. Fully unrolled, its subgroups' loads pushed each other out of the cache: 5.6 ms a
+  sliding-window layer and 55.6 a full one at 4,096 rows, now 3.3 and 18.7 with the same arithmetic.
+- **gate/up** with GELU, writing down's operand; the **per-layer gate** with its GELU product; and each sub-layer's
+  **output norm, residual add and the next norm** in one pass (`norm_add_w`).
+- **Embeddings:** only the rows of the prompt's different tokens go to the GPU, which gathers them (12 ms; every position's rows took 79).
+- **Tilings** come from [`k850_table.mojo`](../lfm2/kernels/k850_table.mojo), measured by
+  [`tuner/fused.py`](../tuner/README.md#the-adreno-850s-fused-products-fusedpy) for each product and prompt length.
+
+One 4,096-token prefill by kind of kernel (`GEMMA4_PROFILE=1`, which waits after each launch and so adds about 120 ms):
+
+| | gate/up | norms | down | attention, full | q/k/v | attention, sliding | o | per-layer gate | last row | embeddings, per-layer inputs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ms | 150 | 89 | 89 | 62 | 58 | 47 | 43 | 22 | 17 | 17 |
+
+**Checks**, against the fp32 path (`LKH_850=0`, no `GEMMA4_GEMM`):
+- The first four tokens are the same at 300, 512, 1,500 and 4,096 tokens. KL of their logits: at most 4.4e-4, except
+  7.3e-3 for one row at 512 tokens, where the batches give 1.3e-2.
+- 32 greedy tokens after the 4,096-token prompt: the first 19 are the same. At the 20th the fp32 path's two best tokens
+  are 0.016 apart (KL 2.4e-4) and this path takes the other one.
+- 40 prefills in a row leave bit-identical K/V caches in every layer. The norms sum through shared memory for this
+  reason (`_sum64`).
+- The tilings do not change the output: the tuned build's logits are bit-identical, at those four lengths, to the ones
+  from before the table (2 × 2 tiles for everything but q/k/v).
 
 ### On fp16 cooperative matrices (`GEMMA4_GEMM=q`)
 
@@ -564,6 +612,7 @@ on the `adb shell` line dropped the lab's bridge. Then it runs one plain command
 | `fetch.py` | the Mac's sparse copy of `model.safetensors`: the ranges `convert.c` and `reference.py` read, by HTTP range request |
 | `convert.c` | `model.safetensors` to `gemma4.bin` (int4 with searched scales or int8, fp32 norms); macOS and Android, the same bytes |
 | `kernels/g4k.mojo` | decode kernels (int4 and int8 matrix-vector products, norms, RoPE, attention, per-layer inputs, soft-capped head, argmax) and prefill's row and attention kernels |
+| `kernels/g85w.mojo` | the Adreno 850's whole-prompt prefill: products fused with norms, RoPE, GELU and residual adds, one-pass flash attention |
 | `kernels/p_gemm_q8.mojo` | prefill's int8 projections: `llama/kernels/prefill`'s `p_gemm_q4`, unpacking int8 |
 | `model.mojo` | the weights, the embedding rows from the checkpoint, `step()`, `decode()` (recorded and replayed) and `layer()`, and `prefill()` |
 | `gemma4.mojo` | the program: prompt, greedy decode, logits for checking, the phone's timings |

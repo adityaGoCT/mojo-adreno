@@ -650,14 +650,21 @@ def gemm_k_add[WM: Int, WN: Int, BKS: Int, RG: Int, ALONG_K: Bool, GS: Int = 64,
             barrier()
 
 
+@always_inline
+def gelu16[W: Int](x: SIMD[DType.float32, W]) -> SIMD[DType.float32, W]:
+    """GELU, tanh form (gemma4's g4k.gelu_tanh)."""
+    var u = Float32(0.7978845608028654) * (x + Float32(0.044715) * x * x * x)
+    return x / (1 + exp(-2 * u))
+
+
 def gemm_k_swiglu[WM: Int, BKS: Int, RG: Int, ALONG_K: Bool, GS: Int = 64, FMT: Int = Q4, PAD: Int = 8,
-                   REG: Bool = False, PANEL: Bool = False](
+                   REG: Bool = False, PANEL: Bool = False, GELU: Bool = False](
     xa: F16, wq: U32, ws: F16, xo: U32, f: Int32, k: Int32
 ):
     """gate|up with SwiGLU fused (AdrenoBLAS's 'g' epilogue, without interleaving the weights): a workgroup of WM x 2
     subgroups takes gate rows 64 block_idx.x .. and the matching up rows (f further on, W = [gate; up]), subgroup
-    column 0 the gate, 1 the up; silu(gate) up goes to xo as R tiles with k = f (the down product's X). Grid
-    (f / 64, rows / (64 WM)), 128 WM threads."""
+    column 0 the gate, 1 the up; silu(gate) up (GELU: gelu_tanh(gate) up) goes to xo as R tiles with k = f (the down
+    product's X). Grid (f / 64, rows / (64 WM)), 128 WM threads."""
     comptime BN = 128
     comptime LD = BKS + PAD
     var sb = stack_allocation[sb_size[BN, LD, REG](), DType.float16, address_space=AddressSpace.SHARED]()
@@ -682,7 +689,11 @@ def gemm_k_swiglu[WM: Int, BKS: Int, RG: Int, ALONG_K: Bool, GS: Int = 64, FMT: 
                     var o = cb + 16 * tl + 8 * hh
                     var g = sb.load[width=8](l * LDS + o).cast[DType.float32]()
                     var u = sb.load[width=8](64 * LDS + l * LDS + o).cast[DType.float32]()
-                    var a = g / (1 + exp(-g)) * u
+                    var a: SIMD[DType.float32, 8]
+                    comptime if GELU:
+                        a = gelu16[8](g) * u
+                    else:
+                        a = g / (1 + exp(-g)) * u
                     var w = bitcast[DType.uint32, 4](a.cast[DType.float16]())
                     comptime for e in range(4):
                         dst[tl * 512 + hh * 4 + e] = w[e]
