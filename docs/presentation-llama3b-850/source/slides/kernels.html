@@ -1,0 +1,49 @@
+<section id="kernels" class="cmp ker">
+<p class="eyebrow">ADRENO 850 · LLAMA 3.2 3B · Q4_0 PREFILL · KERNEL AND LAYOUT AT EACH STAGE</p>
+<h1>Mojo runs AdrenoBLAS’s kernels and layouts, stage by stage</h1>
+<div class="kt">
+<div class="kr head"><div class="kc s"></div><div class="kc a"><p class="t1">AdrenoBLAS · GLSL</p></div><div class="kc m"><p class="t1">Mojo · lkh, l85</p></div><div class="kc l"><p class="t1">llama.cpp · Qualcomm’s OpenCL</p></div></div>
+<div class="kr"><div class="kc s"><p class="t1">Weights</p><p class="t2">repacked at load</p></div>
+<div class="kc a"><p class="t1">Q4 panels</p><p class="t2">64 columns × 32 k, a scale per 32</p></div>
+<div class="kc m"><p class="t1">Q4 panels</p><p class="t2">64 columns × 32 k, a scale per 64</p></div>
+<div class="kc l"><p class="t1">Transposed Q4_0</p><p class="t2">codes and fp16 scales in two arrays</p></div>
+</div>
+<div class="kr"><div class="kc s"><p class="t1">RMSNorm</p><p class="t2">twice a layer</p></div>
+<div class="kc a"><p class="t1"><span class="mono">normtile2</span></p><p class="t2">→ A tiles, fp16 64 × 16</p></div>
+<div class="kc m"><p class="t1"><span class="mono">norm_pack_ss</span></p><p class="t2">→ A tiles, fp16 64 × 16</p></div>
+<div class="kc l"><p class="t1"><span class="mono">add_rms_norm_mul</span></p><p class="t2">→ fp32 rows; pack_b_f16 per GEMM</p></div>
+</div>
+<div class="kr"><div class="kc s"><p class="t1">QKV + RoPE</p><p class="t2">3 projections</p></div>
+<div class="kc a"><p class="t1"><span class="mono">qkv_rope_q4_512</span></p><p class="t2">→ Q, K and Vᵀ tiles per head</p></div>
+<div class="kc m"><p class="t1"><span class="mono">gemm_k_rope[2, 2]</span></p><p class="t2">→ Q, K and Vᵀ tiles per head</p></div>
+<div class="kc l"><p class="t1"><span class="mono">gemm_noshuffle_q4_0 ×3</span></p><p class="t2">+ rope_norm, set_rows → fp16 KV cache</p></div>
+</div>
+<div class="kr"><div class="kc s"><p class="t1">Attention</p><p class="t2">causal</p></div>
+<div class="kc a"><p class="t1"><span class="mono">fa4</span></p><p class="t2">fp16 tiles, one pass → A tiles</p></div>
+<div class="kc m"><p class="t1"><span class="mono">fa1</span></p><p class="t2">fp16 tiles, one pass → A tiles</p></div>
+<div class="kc l"><p class="t1"><span class="mono">mm_q8_kq_p8, mm_q8_kqv</span></p><p class="t2">Q, K, V to int8 rows, 96 queries a time</p></div>
+</div>
+<div class="kr"><div class="kc s"><p class="t1">O and down</p><p class="t2">+ residual</p></div>
+<div class="kc a"><p class="t1"><span class="mono">q4_w2x2_k32_ea</span></p><p class="t2">→ fp32 rows + sums of squares</p></div>
+<div class="kc m"><p class="t1"><span class="mono">gemm_k_add[4, 1]</span></p><p class="t2">→ fp32 rows + sums of squares</p></div>
+<div class="kc l"><p class="t1"><span class="mono">gemm_noshuffle_q4_0</span></p><p class="t2">→ fp32 rows</p></div>
+</div>
+<div class="kr"><div class="kc s"><p class="t1">Gate/up</p><p class="t2">+ SwiGLU</p></div>
+<div class="kc a"><p class="t1"><span class="mono">q4_w1x1_k32_eg</span></p><p class="t2">gate, up interleaved 32 + 32 → A tiles</p></div>
+<div class="kc m"><p class="t1"><span class="mono">gemm_k_swiglu[2]</span></p><p class="t2">64 gate + 64 up rows → A tiles</p></div>
+<div class="kc l"><p class="t1"><span class="mono">gemm_noshuffle_q4_0 ×2</span></p><p class="t2">+ swiglu → fp32 rows</p></div>
+</div>
+<div class="kr"><div class="kc s"><p class="t1">LM head</p><p class="t2">last rows</p></div>
+<div class="kc a"><p class="t1"><span class="mono">q4_w1x1_k32</span></p><p class="t2">A tiles of the last 64 rows</p></div>
+<div class="kc m"><p class="t1"><span class="mono">gemm_k</span></p><p class="t2">A tiles of the last 64 rows</p></div>
+<div class="kc l"><p class="t1"><span class="mono">mul_mv_q6_K</span></p><p class="t2">last row only, Q6_K weights</p></div>
+</div>
+</div>
+<p class="lfoot"><b>Above 512 rows the tiles turn wide:</b> AdrenoBLAS <span class="mono">w1x4</span> for O, <span class="mono">w4x2</span> for down, <span class="mono">w1x2</span> for gate/up · Mojo <span class="mono">[1, 4]</span> for O and down</p>
+<p class="src">Kernels at 512 tokens · llama.cpp 827398b with Qualcomm’s kernel library, names from its own profile, 2026-12-22</p>
+<aside>Which kernel each implementation runs at each stage of a Llama 3.2 3B layer, and the layout it reads or writes. The numbers in a kernel’s name are its workgroup: w2x2 or [2, 2] means 2 subgroup rows by 2 subgroup columns, each subgroup owning a 64 × 64 output tile.
+
+AdrenoBLAS and Mojo share the design: weights repacked once at load into Q4 panels that the B operand is expanded from in registers; activations as fp16 A tiles (64 rows × 16 k, k contiguous) that the A operand loads directly; every kernel writes the next kernel’s operand. Differences: Mojo keeps one fp16 scale per 64 weights (AdrenoBLAS one per 32, ggml’s own Q4_0 block), and it does not interleave gate and up; its workgroup takes 64 gate rows and the matching 64 up rows instead. Mojo’s kernels: lkh.gemm_k_rope, lkh.gemm_k_add, lkh.gemm_k_swiglu, lkh.gemm_k, l85.norm_pack_ss, l85.fa1 (mojo-adreno, llama/model3.mojo). Flash attention is now one pass in both (fa4 and fa1); slide 2’s profile was taken with fa3, the two-pass version.
+
+llama.cpp (Qualcomm’s OpenCL branch, 827398b, with their kernel library) runs its GEMMs on the same matrix units: kernel_gemm_noshuffle_q4_0_f32_coopmat. The activations between its operations are fp32 rows. Before each GEMM, kernel_pack_b_f16_coopmat packs them to fp16. Attention goes through int8: Q, K and V are requantized to int8 rows, kernel_mul_mm_q8_kq_p8 computes scores and probabilities and kernel_mul_mm_q8_kqv the output, 96 query rows at a time. The kernel names come from llama.cpp’s own profiler (GGML_OPENCL_PROFILING).</aside>
+</section>

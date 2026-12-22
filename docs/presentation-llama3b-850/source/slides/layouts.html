@@ -1,0 +1,93 @@
+<section id="layouts" class="cmp lay">
+<p class="eyebrow">ADRENO 850 · LLAMA 3.2 3B · ONE LAYER OF THE 512-TOKEN Q4_0 PREFILL · DATA LAYOUTS</p>
+<h1>Every tensor is stored in the layout its next kernel reads</h1>
+<div class="tab">
+<div class="thead">
+<p class="cw">Weights · repacked once, at load</p>
+<p class="ck">AdrenoBLAS kernel · share of GPU time</p>
+<p class="ca">Activations · written for the next kernel</p>
+</div>
+<div class="trow">
+<div class="wb"><p class="t1">RMSNorm weight γ</p><p class="t2">fp32 [3072], used as is</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="kb o"><p class="t1">1 · RMSNorm</p><p class="t2"><span class="mono">normtile2</span> · 2.4%</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="ab"><p class="t1">A tiles · fp16 [512, 3072]</p><p class="t2">row scales from the residual’s sums of squares</p></div>
+</div>
+<div class="tsep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="trow">
+<div class="wb q"><p class="t1">wqkv · Q4 panels [5120, 3072]</p><p class="t2">Q and K rows of each head paired (d, d + 64)</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="kb"><p class="t1">2 · QKV GEMM + RoPE</p><p class="t2"><span class="mono">qkv_rope_q4_512</span> · 14.1%</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="ab"><p class="t1">Q, K tiles per head, rotated · Vᵀ tiles</p><p class="t2">Q [24][512, 128] · K [8][512, 128] · Vᵀ [8][128, 512]</p></div>
+</div>
+<div class="tsep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="trow">
+<div class="wb none"><p class="t1">No weights</p><p class="t2">reads the Q, K and Vᵀ tiles written above</p></div>
+<div class="ar gap"></div>
+<div class="kb o"><p class="t1">3 · Flash attention</p><p class="t2"><span class="mono">fa3</span> · 5.7%</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="ab"><p class="t1">O · A tiles [512, 3072]</p><p class="t2">stored straight from the accumulator</p></div>
+</div>
+<div class="tsep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="trow">
+<div class="wb q"><p class="t1">wo · Q4 panels [3072, 3072]</p><p class="t2">one fp16 scale per 32 weights</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="kb"><p class="t1">4 · O GEMM + residual</p><p class="t2"><span class="mono">q4_w2x2_k32_ea</span> · 9.7%</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="ab r"><p class="t1">Residual rows · fp32 [512, 3072]</p><p class="t2">+= O Woᵀ, with each row’s sums of squares</p></div>
+</div>
+<div class="tsep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="trow">
+<div class="wb"><p class="t1">RMSNorm weight γ</p><p class="t2">fp32 [3072], used as is</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="kb o"><p class="t1">5 · RMSNorm</p><p class="t2"><span class="mono">normtile2</span> · 2.4%</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="ab"><p class="t1">A tiles · fp16 [512, 3072]</p><p class="t2">no reduction pass: the sums came with the add</p></div>
+</div>
+<div class="tsep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="trow">
+<div class="wb q"><p class="t1">wgu · Q4 panels [16384, 3072]</p><p class="t2">gate and up rows interleaved 32 + 32</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="kb"><p class="t1">6 · Gate/up GEMM + SwiGLU</p><p class="t2"><span class="mono">q4_w1x1_k32_eg</span> · 41.8%</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="ab"><p class="t1">silu(gate) · up · A tiles [512, 8192]</p><p class="t2">each 64-column tile holds its own gate and up</p></div>
+</div>
+<div class="tsep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="trow">
+<div class="wb q"><p class="t1">wd · Q4 panels [3072, 8192]</p><p class="t2">one fp16 scale per 32 weights</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="kb"><p class="t1">7 · Down GEMM + residual</p><p class="t2"><span class="mono">q4_w2x2_k32_ea</span> · 22.5%</p></div>
+<x-shape kind="arrow-right" class="ar"></x-shape>
+<div class="ab r"><p class="t1">Residual rows · fp32 [512, 3072]</p><p class="t2">+= down, with sums of squares for the next norm</p></div>
+</div>
+</div>
+<p class="lfoot"><b>×28 layers</b> · then RMSNorm and the LM head, <span class="mono">q4_w1x1_k32</span> (1.5%), on the last 64 rows’ A tiles only</p>
+<div class="why">
+<div class="wcard">
+<h3>A tiles</h3>
+<p>fp16, 64 rows × 16 k per tile, k contiguous: the A operand loads with no packing pass</p>
+</div>
+<div class="wcard">
+<h3>Q4 panels</h3>
+<p>Lane n reads column n’s 4-bit weights and expands them into the B operand</p>
+</div>
+<div class="wcard">
+<h3>Reading a variant name</h3>
+<p><span class="mono">w2x2</span>: 2 × 2 subgroups · <span class="mono">k32</span>: K steps of 32 · <span class="mono">ea</span>, <span class="mono">eg</span>: residual, SwiGLU epilogue</p>
+</div>
+</div>
+<p class="src">AdrenoBLAS on a Qualcomm Device Cloud Adreno 850 phone, 2026-11-24 · GPU time per kernel from llama3b -p, 196.9 ms per prefill</p>
+<aside>One transformer layer of the Llama 3.2 3B prefill at 512 tokens, as AdrenoBLAS runs it. The rule behind every layout: each kernel writes its output in exactly the layout the next kernel reads, so no kernel spends time repacking anything at run time. All weight repacking happens once, when the model is exported.
+
+Why these layouts: on the Adreno 850’s matrix unit, an A matrix holds one row per lane, a B matrix holds one output column per lane, and an accumulator holds one row per lane with the columns as elements. A tiles: fp16 activations in 64-row panels of 64 × 16 tiles (2 KB each), k contiguous inside a tile and tiles adjacent along k, so a subgroup loads an A operand with one contiguous read. Q4 panels: the Q4_0 weights (ggml’s blocks of 32 along k, one fp16 scale each), arranged per 64 output columns and 32-deep k block so that each column’s 4-bit values sit next to its neighbours’; lane n loads column n’s 16 bytes and its scale and expands them into the B operand in registers, two values per shift, mask and subtract. No shared memory and no fp16 copy of the weights.
+
+Load-time changes to the weights: q, k and v projections fused into one [5120, 3072] matrix, with the Q and K rows of each head permuted to 0, 64, 1, 65, … so the two halves RoPE rotates together land in one lane (Q Kᵀ is unchanged by the common permutation); gate and up fused into one [16384, 3072] matrix, interleaved 32 rows at a time, so every 64-column output tile holds matching gate and up columns and computes silu(gate) · up by itself.
+
+Per stage: (1) RMSNorm (normtile2) reads the fp32 residual and the per-row sums of squares the previous GEMM left behind (layer 0 uses normtile, which computes them), applies γ and writes A tiles. (2) The QKV GEMM is AdrenoBLAS’s Q4_0 kernel at a 128 × 64 workgroup tile (q4_w2x1_k32) with a RoPE epilogue, writing Q and K as A-style tiles per head and V transposed per KV head: exactly the operands flash attention multiplies. (3) fa3: one workgroup per head and 64-row query block, causal blocks only, two subgroups splitting the key blocks; it writes O as A tiles for the next GEMM. (4) and (7): q4_w2x2_k32_ea, 2 × 2 subgroups of 64 × 64, adds the product into the fp32 residual and writes each row’s sum of squares per 64 columns. (6) q4_w1x1_k32_eg, one subgroup per 64 × 64 tile, applies SwiGLU and writes the down projection’s A tiles. After 28 layers, a final RMSNorm and the LM head (q4_w1x1_k32) on the last 64 rows only, whose A tiles sit together at the end of the buffer.
+
+Percentages: GPU time per kernel from llama3b -p on 2026-11-24 (Qualcomm Device Cloud SM8975, 196.9 ms for the whole prefill); the two RMSNorms share 4.7% and are shown as about half each. The kernels are the ones AdrenoBLAS’s tuner picked for these shapes at 512 rows.
+
+Mojo’s version uses the same layouts: packed fp16 A tiles written by its norms and epilogues, int4 weights repacked at load into the same per-lane panels (with one scale per 64 weights), the same Q/K row pairing, and a port of fa3.</aside>
+</section>

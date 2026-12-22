@@ -1,0 +1,59 @@
+<section id="longprompt" class="cmp st">
+<p class="eyebrow">ADRENO 850 · LLAMA 3.2 3B IN MOJO · Q4_0 PREFILL, 512 TO 4,096 TOKENS</p>
+<h1>Mojo now holds 1,965 tok/s at 4K, up from 1,417</h1>
+<div class="cols">
+<div class="pane half">
+<h3>Prefill speed by prompt length, tok/s</h3>
+<div class="chart"><svg width="790" height="552" viewBox="0 0 790 552" aria-label="Line chart of prefill speed against prompt length, 512 to 4,096 tokens. Mojo before: 2,428 falling to 1,417 tokens per second. Mojo now: 2,428 falling to 1,965. AdrenoBLAS: 2,569 at 512 and 2,290 at 2,048. llama.cpp: 1,415 falling to 994."><line x1="90" x2="570" y1="500.0" y2="500.0" stroke="#DCD7CB" stroke-width="2"/><line x1="90" x2="570" y1="328.6" y2="328.6" stroke="#DCD7CB" stroke-width="2"/><line x1="90" x2="570" y1="157.1" y2="157.1" stroke="#DCD7CB" stroke-width="2"/><polyline points="90,83.8 250,202.6 410,234.5 570,257.1" fill="none" stroke="#D9A184" stroke-width="4" stroke-dasharray="6 8" stroke-linejoin="round"/><circle cx="90" cy="83.8" r="6" fill="#D9A184" stroke="#FCFBF8" stroke-width="2"/><circle cx="250" cy="202.6" r="6" fill="#D9A184" stroke="#FCFBF8" stroke-width="2"/><circle cx="410" cy="234.5" r="6" fill="#D9A184" stroke="#FCFBF8" stroke-width="2"/><circle cx="570" cy="257.1" r="6" fill="#D9A184" stroke="#FCFBF8" stroke-width="2"/><polyline points="90,83.8 250,93.0 410,121.7 570,163.1" fill="none" stroke="#B4501F" stroke-width="5" stroke-linejoin="round"/><circle cx="90" cy="83.8" r="6" fill="#B4501F" stroke="#FCFBF8" stroke-width="2"/><circle cx="250" cy="93.0" r="6" fill="#B4501F" stroke="#FCFBF8" stroke-width="2"/><circle cx="410" cy="121.7" r="6" fill="#B4501F" stroke="#FCFBF8" stroke-width="2"/><circle cx="570" cy="163.1" r="6" fill="#B4501F" stroke="#FCFBF8" stroke-width="2"/><polyline points="90,59.6 250,78.8 410,107.4" fill="none" stroke="#2A5FA6" stroke-width="4" stroke-linejoin="round"/><circle cx="90" cy="59.6" r="6" fill="#2A5FA6" stroke="#FCFBF8" stroke-width="2"/><circle cx="250" cy="78.8" r="6" fill="#2A5FA6" stroke="#FCFBF8" stroke-width="2"/><circle cx="410" cy="107.4" r="6" fill="#2A5FA6" stroke="#FCFBF8" stroke-width="2"/><polyline points="90,257.4 250,261.7 410,286.6 570,329.6" fill="none" stroke="#5B6476" stroke-width="4" stroke-linejoin="round"/><circle cx="90" cy="257.4" r="6" fill="#5B6476" stroke="#FCFBF8" stroke-width="2"/><circle cx="250" cy="261.7" r="6" fill="#5B6476" stroke="#FCFBF8" stroke-width="2"/><circle cx="410" cy="286.6" r="6" fill="#5B6476" stroke="#FCFBF8" stroke-width="2"/><circle cx="570" cy="329.6" r="6" fill="#5B6476" stroke="#FCFBF8" stroke-width="2"/></svg>
+<p class="cl" style="left:0px;top:484px;width:78px;text-align:right">0</p>
+<p class="cl" style="left:0px;top:313px;width:78px;text-align:right">1,000</p>
+<p class="cl" style="left:0px;top:141px;width:78px;text-align:right">2,000</p>
+<p class="cl" style="left:40px;top:512px;width:100px;text-align:center">512</p>
+<p class="cl" style="left:200px;top:512px;width:100px;text-align:center">1,024</p>
+<p class="cl" style="left:360px;top:512px;width:100px;text-align:center">2,048</p>
+<p class="cl" style="left:520px;top:512px;width:100px;text-align:center">4,096</p>
+<p class="cl" style="left:588px;top:147px;width:204px;text-align:left"><b>Mojo now</b> 1,965</p>
+<p class="cl" style="left:588px;top:241px;width:204px;text-align:left"><b>Before</b> 1,417</p>
+<p class="cl" style="left:588px;top:314px;width:204px;text-align:left"><b>llama.cpp</b> 994</p>
+<p class="cl" style="left:424px;top:65px;width:260px;text-align:left"><b>AdrenoBLAS</b> 2,290</p>
+<p class="cl" style="left:0px;top:34px;width:76px;text-align:right">2,569</p>
+<p class="cl" style="left:0px;top:72px;width:76px;text-align:right">2,428</p>
+<p class="cl" style="left:0px;top:241px;width:76px;text-align:right">1,415</p>
+</div>
+</div>
+<div class="pane half">
+<h3>One 4K prefill by stage, before → now</h3>
+<div class="short">
+<div class="br"><p class="bl">Down GEMM</p><div class="b2"><div class="bf old" style="width:230px"></div><div class="bf new" style="width:100px"></div></div><p class="bv">960 → <b>416 ms</b></p></div>
+<div class="br"><p class="bl">Gate/up GEMM</p><div class="b2"><div class="bf old" style="width:172px"></div><div class="bf new" style="width:180px"></div></div><p class="bv">718 → 750 ms</p></div>
+<div class="br"><p class="bl">Attention</p><div class="b2"><div class="bf old" style="width:112px"></div><div class="bf new" style="width:85px"></div></div><p class="bv">468 → <b>355 ms</b></p></div>
+<div class="br"><p class="bl">O GEMM</p><div class="b2"><div class="bf old" style="width:68px"></div><div class="bf new" style="width:40px"></div></div><p class="bv">283 → <b>169 ms</b></p></div>
+<div class="br"><p class="bl">QKV GEMM + RoPE</p><div class="b2"><div class="bf old" style="width:68px"></div><div class="bf new" style="width:72px"></div></div><p class="bv">282 → 301 ms</p></div>
+<div class="br"><p class="bl">RMSNorms</p><div class="b2"><div class="bf old" style="width:26px"></div><div class="bf new" style="width:32px"></div></div><p class="bv">107 → 134 ms</p></div>
+<div class="br"><p class="bl">Rest</p><div class="b2"><div class="bf old" style="width:12px"></div><div class="bf new" style="width:7px"></div></div><p class="bv">51 → 30 ms</p></div>
+</div>
+</div>
+</div>
+<div class="why">
+<div class="wcard">
+<h3>GEMM tiles: 658 ms back</h3>
+<p>O and down kept the tall tiles tuned at 512 rows; wide [1, 4] tiles hold 13–14 TFLOP/s</p>
+</div>
+<div class="wcard">
+<h3>Attention: 113 ms back</h3>
+<p>Two passes computed QKᵀ twice; one pass does 16 tile products a block pair, not 24</p>
+</div>
+<div class="wcard">
+<h3>What stays below 512’s rate</h3>
+<p>Attention grows with length², and a 4K run heats the GPU: 1.33 GHz on average, not 1.45</p>
+</div>
+</div>
+<p class="src">Adreno 850 phone, 2026-12-22 · speeds: mean of 6 prefills in 2 rounds, each set from 40 °C · stages: warm profile, one prefill</p>
+<aside>Why the Mojo prefill slowed from about 2,430 tokens/s at 512 tokens to 1,417 at 4,096, and what came back. Same phone, same day, every set of three prefills started at or below 40 °C, two rounds; the chart shows means. Mojo before: 2,428 / 1,735 / 1,549 / 1,417 tokens/s at 512 / 1,024 / 2,048 / 4,096. Mojo now: 2,428 / 2,374 / 2,207 / 1,965. AdrenoBLAS with its new one-pass attention (fa4): 2,569 / 2,457 / 2,290 at 512 / 1,024 / 2,048. llama.cpp (Qualcomm’s OpenCL branch 827398b with their kernel library): 1,415 / 1,390 / 1,245 / 994. Mojo is 2.0x llama.cpp at 4K, 1.7x at 512. Best single runs: Mojo 2,502 tokens/s at 512 and 1,998 at 4K. These start warmer than slide 1’s runs of 2026-12-16 (35 °C), so they read a few percent lower.
+
+Three causes. First, the largest: the O and down GEMMs used a 4 × 1 workgroup (four subgroup rows, one column) chosen at 512 rows, where it is the best. With more rows its rate drops: at 4K down ran at about 6 TFLOP/s and O at about 8. A 1 × 4 workgroup (one subgroup row, four columns) reaches about 14 and 13 there. The model now picks the tiling by the prompt’s rows. Second, flash attention made two passes over the key blocks, one for the softmax’s maximum and sum, one for the output, computing Q Kᵀ in both. The new kernel makes one pass against a running reference per row and rescales the accumulated output only when a row’s reference moves: 16 tile products per pair of key blocks instead of 24. Third, heat: a 4K prefill ends at 71–76 °C, and the GPU clock averaged 1.33 GHz of 1.45 during the runs.
+
+Why not the same rate at 4K as at 512: the GEMMs’ work per token is constant, but attention’s grows with the prompt. At the matrix units’ peak the GEMMs alone need 1.32 s for 4,096 tokens; with attention’s 0.34 s that is about 2,400 tokens/s before norms and heat.
+
+Stage times are from a warm profile that waits after each kind of kernel, so its total is a few percent above the unprofiled prefill: 2,870 ms before, 2,155 now. Gate/up, QKV and the norms did not change; they read slightly slower now because the busier GPU ran at a lower clock, 1.33 GHz on average against 1.40 before. Output check, last-token logits against the fp32 path at 4K: KL 8.2e-4 now, 9.5e-4 before, same top token; at 512, 1.7e-4 and 1.8e-4.</aside>
+</section>

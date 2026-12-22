@@ -1,0 +1,95 @@
+<section id="llama3b" class="cmp">
+<p class="eyebrow">ADRENO 850 · LLAMA 3.2 3B · Q4_0 PREFILL, 512-TOKEN PROMPT · ONE LAYER OF 28</p>
+<h1>AdrenoBLAS and Mojo prefill 1.75–1.8x faster than llama.cpp</h1>
+<div class="lanes">
+<div class="lane ab">
+<h3>AdrenoBLAS and Mojo · matrix units</h3>
+<div class="lhead">
+<div class="stat">
+<p class="big">2,602 tok/s</p>
+<p class="slab"><b>AdrenoBLAS</b> · C + Vulkan · 196.8 ms</p>
+</div>
+<div class="stat">
+<p class="big mojo">2,537 tok/s</p>
+<p class="slab"><b>Mojo</b> · same kernels · 201.8 ms</p>
+</div>
+</div>
+<div class="lsub">
+<p class="c1">Same 7 kernels a layer</p>
+<p>AdrenoBLAS GPU time · 512-token profile</p>
+</div>
+<div class="rows">
+<div class="krow"><p class="kbox o">RMSNorm → packed tiles</p><div class="track"><div class="fill o" style="width:8px"></div></div><p class="kval"><b>4.7 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">QKV GEMM + RoPE</p><div class="track"><div class="fill" style="width:46px"></div></div><p class="kval"><b>27.7 ms</b> · 16.3 TFLOP/s</p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox o">Flash attention</p><div class="track"><div class="fill o" style="width:19px"></div></div><p class="kval"><b>11.3 ms</b> · 4.0 TFLOP/s</p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">O GEMM + residual</p><div class="track"><div class="fill" style="width:32px"></div></div><p class="kval"><b>19.0 ms</b> · 14.2 TFLOP/s</p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox o">RMSNorm → packed tiles</p><div class="track"><div class="fill o" style="width:8px"></div></div><p class="kval"><b>4.7 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">Gate/up GEMM + SwiGLU</p><div class="track"><div class="fill" style="width:137px"></div></div><p class="kval"><b>82.3 ms</b> · 17.5 TFLOP/s</p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">Down GEMM + residual</p><div class="track"><div class="fill" style="width:74px"></div></div><p class="kval"><b>44.3 ms</b> · 16.3 TFLOP/s</p></div>
+</div>
+<p class="lfoot"><b>×28 layers</b> + LM head, 3.0 ms · ~200 kernels a prefill</p>
+</div>
+<div class="lane lc">
+<h3>llama.cpp · Qualcomm’s OpenCL branch</h3>
+<div class="lhead">
+<div class="stat">
+<p class="big">1,446 tok/s</p>
+<p class="slab"><b>354 ms</b> per prefill · GEMM kernels at 17 TFLOP/s</p>
+</div>
+</div>
+<div class="lsub">
+<p>GPU kernel time · 512-token profile</p>
+</div>
+<div class="rows">
+<div class="krow"><p class="kbox o">Residual add + RMSNorm</p><div class="track"><div class="fill o" style="width:15px"></div></div><p class="kval"><b>8.8 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">3 GEMMs, RoPE, KV cache</p><div class="track"><div class="fill" style="width:77px"></div></div><p class="kval"><b>46.3 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox o">Attention, int8 scores</p><div class="track"><div class="fill o" style="width:130px"></div></div><p class="kval"><b>78.1 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">O GEMM</p><div class="track"><div class="fill" style="width:33px"></div></div><p class="kval"><b>19.7 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox o">Residual add + RMSNorm</p><div class="track"><div class="fill o" style="width:15px"></div></div><p class="kval"><b>8.8 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">2 GEMMs + SwiGLU</p><div class="track"><div class="fill" style="width:180px"></div></div><p class="kval"><b>108.1 ms</b></p></div>
+<div class="sep"><x-shape kind="arrow-down" class="arr"></x-shape></div>
+<div class="krow"><p class="kbox g">Down GEMM</p><div class="track"><div class="fill" style="width:83px"></div></div><p class="kval"><b>49.9 ms</b></p></div>
+</div>
+<p class="lfoot"><b>×28 layers</b> + LM head, 4.9 ms · 1,623 kernels a prefill</p>
+</div>
+</div>
+<div class="why">
+<div class="wcard">
+<h3>GEMMs: matrix units on both</h3>
+<p>Both reach 14–17.5 TFLOP/s inside their GEMM kernels; the gap is around them</p>
+</div>
+<div class="wcard">
+<h3>Attention: 11 ms against 78</h3>
+<p>fp16 tiles on the matrix units, against int8 scores in chunks of 96 queries</p>
+</div>
+<div class="wcard">
+<h3>Glue: 9 ms against 72</h3>
+<p>Packing, norms, RoPE and SwiGLU: fused into the GEMMs, against kernels of their own</p>
+</div>
+</div>
+<p class="src">Adreno 850 phones · AdrenoBLAS 2026-11-21 · Mojo and llama.cpp 827398b + kernel library, 2026-12-16; its profile, 2026-12-22</p>
+<aside>All three runs: Llama 3.2 3B Instruct, Q4_0 weights, a 512-token prompt, on Qualcomm Device Cloud SM8975 reference phones (Adreno 850, 1.45 GHz, Android 17). Times cover the whole prefill.
+
+AdrenoBLAS (adrenoblas repo, ablas/llama3b): measured 2026-11-21, stock Vulkan driver. Every GEMM runs through AdrenoBLAS on the matrix units (Vulkan cooperative matrices); Q4_0 weights use ggml’s rounding and are pre-tiled at export; activations are written already packed by the kernel that produces them. 196.8 ms = 2,602 tok/s, best of 3 after a warm-up, each run starting below 45 °C; 15.2 TFLOP/s counting the linear layers, the LM head and causal attention; the measured fp16 matrix peak is 17.5 TFLOP/s. Against an fp32 reference with the same weights: last-token logits cosine 0.99993, same top-1, KL 5e-4. The seven kernels per layer: RMSNorm writing packed tiles; one GEMM for Q, K and V with RoPE in its epilogue; flash attention (two passes, causal blocks only); the O GEMM adding into the fp32 residual with the row sums of squares for the next RMSNorm; RMSNorm; one GEMM for gate and up with SwiGLU in its epilogue; the down GEMM adding into the residual. 28 layers plus the final RMSNorm and the LM head make about 200 dispatches in one command buffer, with no CPU work in between.
+
+Profile: GPU time per kernel from llama3b -p at the same 512-token prompt, on 2026-11-24 (Qualcomm Device Cloud SM8975, 196.9 ms for the whole prefill, the same kernels as the headline run). The profile reports both RMSNorms together (4.7%), shown here as about half each. TFLOP/s inside the model: 14–17.5 for the GEMMs (17.1–17.7 in isolation); attention 4.0 useful TFLOP/s, causal blocks only. At a 2,048-token prompt attention grows to 14.6% of the time.
+
+llama.cpp: qualcomm/llama.cpp, branch opencl/x2-unified-everything at 827398b, with Qualcomm’s libadreno-opencl-kernels.so, measured 2026-12-16 with llama-bench, each run gated at 35 °C: 1,446 tok/s at 512 tokens (1,425 with its open kernels alone). Its profile is from 2026-12-22, on the same kind of phone: the same commit built with GGML_OPENCL_PROFILING, one 512-token prompt, 324.8 ms of kernel time in 1,623 kernels. Grouped by stage: the 193 GEMM kernels 169.9 ms (gemm_noshuffle_q4_0_f32_coopmat, on the matrix units, about 17 TFLOP/s while they run); attention 78.1 ms (mul_mm_q8_kq_p8, mul_mm_q8_kqv and their helpers, int8 scores and probabilities in chunks of 96 query rows); packing the fp32 activations to fp16 before each GEMM 29.5 ms (pack_b_f16_coopmat); SwiGLU 18.2 ms; residual add with RMSNorm 17.6 ms (shown as half for each of the two norms); RoPE and KV-cache writes 6.4 ms; the last row and LM head 4.9 ms. Each stage’s bar includes its own packing. The remaining ~29 ms of the 354 ms prefill is time between kernels. The same profile with its open kernels alone looks the same: 172.8 ms of GEMMs, 329.8 ms in all.
+
+This corrects an earlier version of this slide, which placed llama.cpp’s GEMMs on the shader ALUs: the profile shows them on the matrix units.
+
+Mojo (mojo-adreno, llama/model3.mojo with LLAMA_GEMM=k, kernels in lfm2/kernels/lkh.mojo and llama/kernels/l85.mojo): the same seven kernels per layer as AdrenoBLAS, written in Mojo and compiled to SPIR-V for the stock Vulkan driver, with the same Q4_0 unpacking in registers and the same fused epilogues and flash attention. Measured 2026-12-16 on the same phone as llama.cpp, the two interleaved, each run starting at or below 35 °C: 201.8 ms = 2,537 tok/s (1.75x llama.cpp), about 14.8 TFLOP/s by the same FLOP count. Against an fp32 reference: KL 1.8e-4, 32 of 32 greedy tokens the same. How the two times differ: AdrenoBLAS’s is GPU time between timestamps inside one command buffer, with the token embedding done on the CPU before it starts; Mojo’s is wall-clock time around the whole call (embedding, every launch, an fp16 copy of the KV cache for decoding, the logits back to the CPU). On one phone on 2026-11-24, both from a 45 °C start: Mojo 213.3 ms, AdrenoBLAS 196.0 ms. The bars are AdrenoBLAS’s profile; Mojo runs the same seven kernels.
+
+For context: upstream llama.cpp 1fdda89, measured on 2026-11-21 alongside AdrenoBLAS, ran this prompt at 456 tok/s.</aside>
+</section>
