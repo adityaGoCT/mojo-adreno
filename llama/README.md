@@ -383,6 +383,48 @@ different order through 28 layers; decode's rows: median 2.9e-5, max 2.7e-4). Ch
 logits. The answer to the 4K prompt (`prompts/long4k.txt`: the start of `BLOG-COOPMAT.md`, then "Summarize the text
 above in three sentences.") starts "The author of the text has successfully…" on the 3B.
 
+### On the Adreno 850's matrix units, 512 to 4,096 tokens (Llama 3.2 3B)
+
+`LLAMA_GEMM=k` runs the prompt on the Adreno 850's matrix units with AdrenoBLAS's recipes: seven kernels a layer, each
+writing the next one's operand (`l85.norm_pack_ss`, `lkh.gemm_k_rope`, `l85.fa1`, `lkh.gemm_k_add` for o and down,
+`lkh.gemm_k_swiglu`). Its rate used to fall from about 2,430 tokens/s at 512 tokens to 1,417 at 4,096. Two changes
+brought most of the avoidable part back:
+
+- **The o and down tiling follows the prompt's rows.** Both ran a 4 x 1 workgroup (four subgroup rows), the best at 512
+  rows. With more rows its rate falls: at 4,096 down ran at 6 TFLOP/s and o at 8. A 1 x 4 workgroup (four subgroup
+  columns) holds 14 and 13 there. `add_reg` takes 4 x 1 up to 512 rows and 1 x 4 beyond (`LLAMA_ADD=41|14|42` forces one).
+- **Flash attention in one pass** (`l85.fa1`; `LLAMA_FA=2` runs the two-pass `l85.fa`). The two-pass kernel computes
+  Q K^T twice: once for the softmax's row maximum and sum, once for P V. `fa1` keeps a running reference r per row, takes
+  P = exp(S - r), and rescales the accumulated output only when a row's scores pass r. That is 16 tile products per
+  pair of key blocks, not 24.
+- `prefill` no longer allocates the unfused path's buffers (1.8 GB of scores at 4,096 tokens).
+
+| tokens | before | now | llama.cpp |
+|---|---|---|---|
+| 512 | 2,428 | 2,428 | 1,415 |
+| 1,024 | 1,735 | 2,374 | 1,390 |
+| 2,048 | 1,549 | 2,207 | 1,245 |
+| 4,096 | 1,417 | **1,965** | 994 |
+
+Tokens/s on a Qualcomm Device Cloud SM8975 (2026-12-22): the mean of six prefills in two rounds, each set of three
+started at or below 40 °C. The best runs reach 2,502 at 512 and 1,998 at 4,096. llama.cpp is Qualcomm's OpenCL branch at
+827398b with their kernel library, flash attention on, the same Q4_0 weights.
+
+One 4,096-token prefill by kind of kernel (`LLAMA_PROFILE=1`, a warm run; ms):
+
+| | down | gate/up | attention | o | q/k/v + RoPE | norms | rest | total |
+|---|---|---|---|---|---|---|---|---|
+| before | 960 | 718 | 468 | 283 | 282 | 107 | 51 | 2,870 |
+| now | 416 | 750 | 355 | 169 | 301 | 134 | 30 | 2,155 |
+
+**What still falls with length.** Attention's work grows with the square of the prompt, and a 4,096-token prefill heats
+the GPU to 71–76 °C, where the clock averages 1.33 GHz, not 1.45. At the matrix units' peak rate the products alone need
+1.32 s for 4,096 tokens, so with this attention about 2,400 tokens/s is the limit there, before norms and heat.
+
+**Checks.** Last-token logits against the fp32 path (`LLAMA_GEMM=0`): KL 8.2e-4 at 4,096 tokens (9.5e-4 before) and
+1.7e-4 at 512 (1.8e-4 before), with the same top token. Llama 3.2
+1B, whose heads are 64 wide: KL 9.1e-5 at 512 tokens (1.3e-4 with the two-pass kernel), same top token.
+
 ### A/B against GLSL: what the route through LLVM IR cost
 
 The stock driver first ran this model at 1,392 ms/token, 4.9x slower than now. To see whether the

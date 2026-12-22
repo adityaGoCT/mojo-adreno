@@ -80,6 +80,9 @@ struct Llama3(Movable):
     var xb: DeviceBuffer[DType.float16]  # LLAMA_GEMM=k: silu(gate) up packed for down (gate|up reads xa)
     var ss: DeviceBuffer[DType.float32]  # LLAMA_GEMM=k: the residual epilogues' sums of squares, D / 64 a row
     var qkvt: Int  # LLAMA_QKV: q|k|v with the RoPE epilogue, tiling 21 / 22 / 42 (WM WN); 0: unfused
+    var addt: Int  # LLAMA_ADD: o's and down's tiling (subgroups WM WN), 41 / 14 / 42; 0: by the prompt's rows
+    var gut: Int  # LLAMA_GU: gate|up's subgroup rows a workgroup, 1 or 2
+    var fa1: Bool  # the prompt's attention in one pass (l85.fa1; LLAMA_FA=2: l85.fa, two passes)
     var reg: Bool  # LLAMA_GEMM=k's products with the int4 weights dequantized in registers, from panels (LLAMA_REG=0: off)
     var pw: Dict[String, DeviceBuffer[DType.uint32]]  # lkh.repack_q4's panels of the projections (reg)
     var ps: Dict[String, DeviceBuffer[DType.float16]]  # and their scales
@@ -182,6 +185,9 @@ struct Llama3(Movable):
         self.ss = ctx.enqueue_create_buffer[DType.float32](self.CAP * (D // 64))
         self.reg = False
         self.qkvt = 22
+        self.addt = Int(getenv("LLAMA_ADD", "0"))
+        self.gut = Int(getenv("LLAMA_GU", "2"))
+        self.fa1 = getenv("LLAMA_FA") != "2"
         self.pw = Dict[String, DeviceBuffer[DType.uint32]]()
         self.ps = Dict[String, DeviceBuffer[DType.float16]]()
         self.rows_r = getenv("LLAMA_GEMV") != "old"
@@ -841,7 +847,11 @@ struct Llama3(Movable):
         self.tick("o + add")
         self.norm_ss(xr, p + "mlp_norm", rows)
         var wgu = p + "wgu"
-        if self.reg:
+        if self.reg and self.gut == 1:
+            ctx.enqueue_function[lkh.gemm_k_swiglu[1, 32, 1, True, REG=True, PANEL=True]](
+                self.xa, self.pw[wgu], self.ps[wgu], xb32, Int32(self.F), Int32(D),
+                grid_dim=Dim(self.F // 64, rows // 64), block_dim=128)
+        elif self.reg:
             ctx.enqueue_function[lkh.gemm_k_swiglu[2, 32, 1, True, REG=True, PANEL=True]](
                 self.xa, self.pw[wgu], self.ps[wgu], xb32, Int32(self.F), Int32(D),
                 grid_dim=Dim(self.F // 64, rows // 128), block_dim=256)
@@ -888,17 +898,32 @@ struct Llama3(Movable):
 
     def add_reg(self, name: String, x: DeviceBuffer[DType.float16], d: Int, k: Int, n: Int, rows: Int,
                 xr: DeviceBuffer[DType.float32]) raises:
-        """xr += x W^T (the residual epilogue) with W's panels dequantized in registers. 4 x 1 or 2 x 1 subgroups:
-        2 x 2 gives wrong sums with this epilogue on the 850 (driver E17.52.10.04; with B from shared memory it is
-        right)."""
-        if rows % 256 == 0:
-            self.ctx.enqueue_function[lkh.gemm_k_add[4, 1, 32, 1, True, 64, lkh.Q4, 8, True, True]](
-                x, self.pw[name], self.ps[name], xr, self.ss, Int32(d), Int32(k), Int32(n),
-                grid_dim=Dim(d // 64, rows // 256), block_dim=256)
+        """xr += x W^T (the residual epilogue) with W's panels dequantized in registers. The tiling follows the rows:
+        tall workgroups (4 x 1) up to 512 rows, wide ones (1 x 4) for longer prompts, where 4 x 1 falls to a third of
+        its rate. 2 x 2 and 2 x 4 give wrong sums with this epilogue on the 850 (driver E17.52.10.04; with B from
+        shared memory 2 x 2 is right)."""
+        var w4 = rows % 256 == 0
+        var t = self.addt
+        if t == 0:
+            t = 41 if rows <= 512 else 14
+        if (t == 41 or t == 42) and not w4:
+            t = 14 if rows > 512 else 21
+        if d % 256 != 0 and t == 14:
+            t = 21
+        if t == 14:
+            self.add_t[1, 4](name, x, d, k, n, rows, xr)
+        elif t == 42:
+            self.add_t[4, 2](name, x, d, k, n, rows, xr)
+        elif t == 41:
+            self.add_t[4, 1](name, x, d, k, n, rows, xr)
         else:
-            self.ctx.enqueue_function[lkh.gemm_k_add[2, 1, 32, 1, True, 64, lkh.Q4, 8, True, True]](
-                x, self.pw[name], self.ps[name], xr, self.ss, Int32(d), Int32(k), Int32(n),
-                grid_dim=Dim(d // 64, rows // 128), block_dim=128)
+            self.add_t[2, 1](name, x, d, k, n, rows, xr)
+
+    def add_t[WM: Int, WN: Int](self, name: String, x: DeviceBuffer[DType.float16], d: Int, k: Int, n: Int, rows: Int,
+                                xr: DeviceBuffer[DType.float32]) raises:
+        self.ctx.enqueue_function[lkh.gemm_k_add[WM, WN, 32, 1, True, 64, lkh.Q4, 8, True, True]](
+            x, self.pw[name], self.ps[name], xr, self.ss, Int32(d), Int32(k), Int32(n),
+            grid_dim=Dim(d // (64 * WN), rows // (64 * WM)), block_dim=64 * WM * WN)
 
     def norm_ss(mut self, xr: DeviceBuffer[DType.float32], w: String, rows: Int) raises:
         """xa = the packed fp16 X of RMSNorm(xr) w, the row scales from self.ss (a residual epilogue's)."""
@@ -939,7 +964,7 @@ struct Llama3(Movable):
         self.flash(l, rows)
 
     def flash(mut self, l: Int, rows: Int) raises:
-        """l85.fa over self.fa's tiles, writing the o product's packed X (xa)."""
+        """l85.fa1 (or fa) over self.fa's tiles, writing the o product's packed X (xa)."""
         var ctx = self.ctx
         var H = self.H
         var KVH = self.KVH
@@ -951,18 +976,32 @@ struct Llama3(Movable):
         var g = Dim(rows // 64, H)
         var hd = Int32(H * self.HD)
         var r = Int32(rows)
-        if self.HD == 128 and nq == 3:
-            ctx.enqueue_function[l85.fa[3, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
-        elif self.HD == 128 and nq == 4:
-            ctx.enqueue_function[l85.fa[4, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
-        elif self.HD == 128:
-            ctx.enqueue_function[l85.fa[8, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
-        elif nq == 3:
-            ctx.enqueue_function[l85.fa[3, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
-        elif nq == 4:
-            ctx.enqueue_function[l85.fa[4, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+        if self.fa1:
+            if self.HD == 128 and nq == 3:
+                ctx.enqueue_function[l85.fa1[3, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif self.HD == 128 and nq == 4:
+                ctx.enqueue_function[l85.fa1[4, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif self.HD == 128:
+                ctx.enqueue_function[l85.fa1[8, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif nq == 3:
+                ctx.enqueue_function[l85.fa1[3, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif nq == 4:
+                ctx.enqueue_function[l85.fa1[4, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            else:
+                ctx.enqueue_function[l85.fa1[8, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
         else:
-            ctx.enqueue_function[l85.fa[8, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            if self.HD == 128 and nq == 3:
+                ctx.enqueue_function[l85.fa[3, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif self.HD == 128 and nq == 4:
+                ctx.enqueue_function[l85.fa[4, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif self.HD == 128:
+                ctx.enqueue_function[l85.fa[8, 128]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif nq == 3:
+                ctx.enqueue_function[l85.fa[3, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            elif nq == 4:
+                ctx.enqueue_function[l85.fa[4, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
+            else:
+                ctx.enqueue_function[l85.fa[8, 64]](qt, kt, vt, xa32, r, hd, grid_dim=g, block_dim=128)
         self.tick("attention")
 
     def attention_p(mut self, l: Int, n: Int, rows: Int, qp: DeviceBuffer[DType.float32],
@@ -1131,16 +1170,18 @@ struct Llama3(Movable):
             self.prefill_chunks(tokens)
             return
         var xr = ctx.enqueue_create_buffer[DType.float32](rows * D)
-        var xnr = ctx.enqueue_create_buffer[DType.float32](rows * D)
-        var qkvr = ctx.enqueue_create_buffer[DType.float32](rows * self.QKV)
-        var attr = ctx.enqueue_create_buffer[DType.float32](rows * H * HD)
-        var gur = ctx.enqueue_create_buffer[DType.float32](rows * 2 * self.F)
-        var actr = ctx.enqueue_create_buffer[DType.float32](rows * self.F)
-        var yr = ctx.enqueue_create_buffer[DType.float32](rows * D)
-        var pscores = ctx.enqueue_create_buffer[DType.float32](rows * H * self.CAP)
-        if self.tr:
+        var u = 0 if self.k850 else rows  # layer_k needs none of these (qkvr only without the RoPE epilogue)
+        var xnr = ctx.enqueue_create_buffer[DType.float32](max(1, u * D))
+        var qkvr = ctx.enqueue_create_buffer[DType.float32](
+            1 if self.k850 and self.reg and self.qkvt != 0 else rows * self.QKV)
+        var attr = ctx.enqueue_create_buffer[DType.float32](max(1, u * H * HD))
+        var gur = ctx.enqueue_create_buffer[DType.float32](max(1, u * 2 * self.F))
+        var actr = ctx.enqueue_create_buffer[DType.float32](max(1, u * self.F))
+        var yr = ctx.enqueue_create_buffer[DType.float32](max(1, u * D))
+        var pscores = ctx.enqueue_create_buffer[DType.float32](max(1, u * H * self.CAP))
+        if self.tr and not self.k850:
             self.pk = ctx.enqueue_create_buffer[DType.float32](rows * H * self.CAP)
-        var qp = ctx.enqueue_create_buffer[DType.float32](rows * H * HD if self.gemmq else 1)  # lg.rope_pack's q
+        var qp = ctx.enqueue_create_buffer[DType.float32](max(1, u * H * HD) if self.gemmq else 1)  # lg.rope_pack's q
         if self.k850:
             self.fa = [ctx.enqueue_create_buffer[DType.float16](rows * H * HD),
                        ctx.enqueue_create_buffer[DType.float16](rows * self.KVH * HD),

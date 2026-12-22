@@ -14,6 +14,7 @@ from std.math import exp, sqrt
 from std.memory import bitcast, stack_allocation
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.memory import AddressSpace
+from max.gpu.primitives.warp import sum as warp_sum
 from max.gpu.compute.arch.mma_spirv import CoopMatrix, MATRIX_A, MATRIX_B, ACCUMULATOR
 
 comptime F32 = UnsafePointer[Float32, MutAnyOrigin]
@@ -215,6 +216,134 @@ def fa[NQ: Int, HD: Int](qt: F16, kt: F16, vt: F16, o: U32, m_rows: Int32, ocols
                 var dst = (ob + c * 1024 + hh * 8) // 2
                 comptime for e in range(4):
                     o[dst + e] = w[e]
+
+
+comptime BIAS = Float32(4)  # fa1: how far a row's reference starts above its running maximum
+
+
+def fa1[NQ: Int, HD: Int](qt: F16, kt: F16, vt: F16, o: U32, m_rows: Int32, ocols: Int32):
+    """fa in a single pass: P = exp(S - r) against a per-row reference r that starts BIAS above the first key-block
+    pair's maximum and moves only when a later maximum passes it (or the row's sum nears fp16's range); then the
+    accumulated P V is rescaled through shared memory. The row sums divide the output at the end. q k^T is computed
+    once, so a pair of key blocks takes 16 tile products instead of fa's 24 (head dim 128). Same operands, output and
+    launch as fa."""
+    comptime assert HD == 64 or HD == 128, "fa1: head dim 64 or 128"
+    comptime KS = HD // 16
+    var M = Int(m_rows)
+    var z = Int(block_idx.y)
+    var g = z // NQ
+    var t = Int(thread_idx.x)
+    var sg = t // 64
+    var l = t % 64
+    var qb = M // 64 - 1 - Int(block_idx.x)
+    var row0 = qb * 64
+    var qa = qt + z * M * HD + qb * 64 * HD
+    var kbase = kt + g * M * HD
+    var vbase = vt + g * HD * M + (sg * (M // 16) * 1024 if HD == 128 else 0)
+    var sh = stack_allocation[2 * 64 * LDS, DType.float16, address_space=AddressSpace.SHARED]()
+    var stat = stack_allocation[256, DType.float32, address_space=AddressSpace.SHARED]()
+    var sb = sg * 64 * LDS
+    var sr = sb + l * LDS
+    var me = sg * 128 + 2 * l
+    var ot = (1 - sg) * 128 + 2 * l
+    var r: Float32 = 0
+    var lsum: Float32 = 0
+    var acc = CoopMatrix[DType.float16, 64, 64, ACCUMULATOR].zero()
+    for kp in range(qb // 2 + 1):
+        var valid = 2 * kp + sg <= qb
+        var kb = min(2 * kp + sg, qb)
+        var s = CoopMatrix[DType.float16, 64, 64, ACCUMULATOR].zero()
+        comptime for kk in range(KS):
+            var a = CoopMatrix[DType.float16, 64, 16, MATRIX_A].load(qa + kk * 1024, 16)
+            var b = CoopMatrix[DType.float16, 16, 64, MATRIX_B].load[row_major=False](kbase + (kb * KS + kk) * 1024, 16)
+            s = a.multiply_add(b, s)
+        s.store(sh.unsafe_offset(sb), LDS)
+        barrier()
+        var lim = l if kb == qb else 63
+        var bm: Float32 = -1e30
+        if valid:
+            comptime for j in range(16):
+                var v = sh.load[width=4](sr + 4 * j).cast[DType.float32]()
+                comptime for i in range(4):
+                    if 4 * j + i <= lim:
+                        bm = max(bm, v[i])
+        stat[me] = bm
+        stat[me + 1] = lsum
+        barrier()
+        var mn = max(bm, stat[ot])  # the pair's row maximum
+        var full = lsum + stat[ot + 1] > 2048
+        if kp == 0:
+            r = mn + BIAS  # nothing is over in the first pair
+        var over = mn > r or full
+        # One branch around the rescaling, the same for both subgroups (the same rows). The accumulator must reach the
+        # code after it on two edges only: the compiler's coopmat lowering crashes on a phi that lists a matrix twice.
+        if warp_sum(Int32(1) if over else Int32(0)) != 0:
+            var rn = r
+            if over:
+                rn = max(mn, r if full else mn) + BIAS
+            var f = exp(r - rn)
+            acc.store(sh.unsafe_offset(sb), LDS)
+            barrier()
+            comptime for j in range(16):
+                sh.store(sr + 4 * j, (sh.load[width=4](sr + 4 * j).cast[DType.float32]() * f).cast[DType.float16]())
+            barrier()
+            acc = CoopMatrix[DType.float16, 64, 64, ACCUMULATOR].load(sh.unsafe_offset(sb), LDS)
+            barrier()
+            s.store(sh.unsafe_offset(sb), LDS)
+            barrier()
+            lsum *= f
+            r = rn
+        comptime for j in range(16):
+            var v = sh.load[width=4](sr + 4 * j).cast[DType.float32]()
+            var p = SIMD[DType.float32, 4](0)
+            comptime for i in range(4):
+                if valid and 4 * j + i <= lim:
+                    p[i] = exp(v[i] - r)
+            lsum += p.reduce_add()
+            sh.store(sr + 4 * j, p.cast[DType.float16]())
+        barrier()
+        comptime if HD == 128:
+            comptime for tt in range(2):
+                var kt2 = min(2 * kp + tt, qb)  # past the diagonal that P tile is all zero
+                comptime for kc in range(4):
+                    var pa = CoopMatrix[DType.float16, 64, 16, MATRIX_A].load(
+                        sh.unsafe_offset(tt * 64 * LDS + kc * 16), LDS)
+                    var vb = CoopMatrix[DType.float16, 16, 64, MATRIX_B].load[row_major=False](
+                        vbase + (kt2 * 4 + kc) * 1024, 16)
+                    acc = pa.multiply_add(vb, acc)
+        else:  # this subgroup's own key block (its P tile; all zero past the diagonal)
+            comptime for kc in range(4):
+                var pa = CoopMatrix[DType.float16, 64, 16, MATRIX_A].load(sh.unsafe_offset(sb + kc * 16), LDS)
+                var vb = CoopMatrix[DType.float16, 16, 64, MATRIX_B].load[row_major=False](
+                    vbase + (kb * 4 + kc) * 1024, 16)
+                acc = pa.multiply_add(vb, acc)
+        barrier()
+    stat[me + 1] = lsum
+    barrier()
+    var inv = 1 / (lsum + stat[ot + 1])
+    acc.store(sh.unsafe_offset(sb), LDS)
+    barrier()
+    comptime if HD == 128:
+        var ob = r_tile(row0 + l, z * HD + sg * 64, Int(ocols))
+        comptime for c in range(4):
+            comptime for hh in range(2):
+                var x = (sh.load[width=8](sr + c * 16 + hh * 8).cast[DType.float32]() * inv).cast[DType.float16]()
+                var w = bitcast[DType.uint32, 4](x)
+                var dst = (ob + c * 1024 + hh * 8) // 2
+                comptime for e in range(4):
+                    o[dst + e] = w[e]
+    else:  # the two partials added; subgroup 0 takes columns 0 .. 31 of its row, subgroup 1 32 .. 63
+        var ob = r_tile(row0 + l, z * HD + sg * 32, Int(ocols))
+        comptime for c in range(2):
+            comptime for hh in range(2):
+                var off = l * LDS + sg * 32 + c * 16 + hh * 8
+                var x = ((sh.load[width=8](off).cast[DType.float32]() + sh.load[width=8](64 * LDS + off).cast[
+                    DType.float32]()) * inv).cast[DType.float16]()
+                var w = bitcast[DType.uint32, 4](x)
+                var dst = (ob + c * 1024 + hh * 8) // 2
+                comptime for e in range(4):
+                    o[dst + e] = w[e]
+
 
 comptime I32 = UnsafePointer[Int32, MutAnyOrigin]
 comptime EPS = Float32(1e-5)
