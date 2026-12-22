@@ -211,3 +211,33 @@ section {
 .st .short .br { height: 78px; }
 .st .bf.old { height: 18px; background: #E0B49C; }
 .st .bf.new { height: 18px; background: var(--orange); }
+
+/* Gemma 4 E2B: stages side by side, and where the difference comes from */
+.gem .gt { display: flex; flex-direction: column; margin-top: 6px; }
+.gem .gr { display: flex; align-items: center; height: 62px; border-bottom: 2px solid var(--line); }
+.gem .gr.head { height: 48px; }
+.gem .gr.tot { height: 68px; border-bottom: none; }
+.cmp.gem .gr p { white-space: nowrap; color: var(--body); }
+.cmp.gem .gr .gs { width: 300px; flex: none; font-weight: 600; color: var(--ink); }
+.cmp.gem .gr .gk { width: 272px; flex: none; color: var(--orange); }
+.cmp.gem .gr .gl { width: 474px; flex: none; }
+.gem .gr .gb { width: 340px; flex: none; }
+.gem .gr div.gb { display: flex; flex-direction: column; gap: 4px; }
+.gem .g1 { height: 18px; border-radius: 0 5px 5px 0; background: var(--orange); }
+.gem .g2 { height: 18px; border-radius: 0 5px 5px 0; background: var(--slate); }
+.cmp.gem .gr .gm { width: 92px; flex: none; text-align: right; font-weight: 600; color: var(--orange); }
+.cmp.gem .gr .gn { width: 130px; flex: none; text-align: right; font-weight: 600; color: var(--slate); }
+.cmp.gem .gr .gd { width: 120px; flex: none; text-align: right; font-weight: 600; color: var(--ink); }
+.cmp.gem .gr.head p { font-weight: 600; color: var(--ink); }
+.cmp.gem .gr.tot p { font-weight: 600; font-size: 28px; }
+.gem .wtab { display: flex; flex-direction: column; margin-top: 10px; }
+.gem .wr { display: flex; align-items: center; height: 100px; border-bottom: 2px solid var(--line); }
+.gem .wr.end { height: 88px; }
+.cmp.gem .wl { width: 280px; flex: none; font-weight: 600; color: var(--ink); white-space: nowrap; }
+.gem .wt { width: 580px; flex: none; display: flex; }
+.gem .wf { height: 44px; border-radius: 6px; }
+.gem .wf.lc { background: var(--slate); }
+.gem .wf.sv { background: #E0B49C; }
+.gem .wf.mj { background: var(--orange); }
+.cmp.gem .wv { width: 130px; flex: none; text-align: right; font-weight: 600; color: var(--ink); white-space: nowrap; }
+.cmp.gem .wy { flex: 1; margin-left: 40px; }

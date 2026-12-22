@@ -146,14 +146,15 @@ or as an [HTML slide viewer](docs/presentation-gpu-npu/gpu-or-npu-on-snapdragon.
 The Adreno 850, from a GEMM worklog to faster LLMs: **[AdrenoBLAS: agent-built GEMMs to faster LLMs](docs/presentation-adrenoblas/adrenoblas-to-mojo.pdf)**
 (3 slides, PDF): how agents took one fp16 GEMM from a naive kernel to 97% of the matrix peak, turned the kernels into
 AdrenoBLAS and AdrenoBLASLt, and carried the recipes into Mojo (Llama 3.2 3B prefill 660 → 200 ms at 512 tokens); then
-Mojo against Qualcomm's own llama.cpp branch on the same phone: Llama 3.2 3B 1.49× faster at 4,096 tokens and 1.75× at
+Mojo against Qualcomm's own llama.cpp branch on the same phone: Llama 3.2 3B 2.02× faster at 4,096 tokens and 1.78× at
 512, Gemma 4 E2B 2.67× at 4,096. Also as an [HTML slide viewer](docs/presentation-adrenoblas/adrenoblas-to-mojo.html)
 (←/→, N for notes) with [speaker notes](docs/presentation-adrenoblas/adrenoblas-to-mojo-speaker-notes.md),
 and as an editable [PowerPoint](docs/presentation-adrenoblas/adrenoblas-to-mojo.pptx) (native charts, notes included).
 
 Llama 3.2 3B on the Adreno 850, kernel by kernel: **[AdrenoBLAS, Mojo and llama.cpp](docs/presentation-llama3b-850/llama3b-on-the-adreno-850.pdf)**
-(5 slides, PDF): which kernel and data layout each implementation runs at every stage, GPU profiles of Qualcomm's
-llama.cpp branch on Llama 3.2 3B and Gemma 4 E2B, and Mojo's 4,096-token prefill from 1,417 to 1,965 tokens/s.
+(7 slides, PDF): which kernel and data layout each implementation runs at every stage, GPU profiles of Qualcomm's
+llama.cpp branch on Llama 3.2 3B and Gemma 4 E2B, Mojo's 4,096-token prefill from 1,417 to 1,965 tokens/s, and
+where Mojo's 2.67× on Gemma comes from, stage by stage.
 
 π0 on the Adreno 850 in one slide: **[π0 in Mojo on the Adreno 850](docs/presentation-pi0/pi0-in-mojo-on-the-adreno-850.pdf)**
 (PDF): AdrenoBLAS's recipes written in Mojo run a 50-action chunk of lerobot/pi0_base in 527 ms, 7.0× faster than

@@ -1,0 +1,28 @@
+<section id="gemmawhy" class="cmp gem">
+<p class="eyebrow">ADRENO 850 · GEMMA 4 E2B · 4,096-TOKEN PROMPT · FROM LLAMA.CPP’S TIME TO MOJO’S</p>
+<h1>Why Mojo is faster: half of the 864 ms is attention</h1>
+<div class="wtab">
+<div class="wr end"><p class="wl">llama.cpp</p><div class="wt"><div class="wf lc" style="margin-left:0px;width:560px"></div></div><p class="wv">1,381 ms</p><p class="wy">7,594 kernels for the 15 layers that run on every row</p></div>
+<div class="wr"><p class="wl">Attention</p><div class="wt"><div class="wf sv" style="margin-left:379px;width:181px"></div></div><p class="wv">−447 ms</p><p class="wy">Mojo: fp16 on the matrix units, 6.6 TFLOP/s. llama.cpp: int8 and fp16 on the shader ALUs, 1.1 TFLOP/s</p></div>
+<div class="wr"><p class="wl">Matrix products</p><div class="wt"><div class="wf sv" style="margin-left:304px;width:75px"></div></div><p class="wv">−185 ms</p><p class="wy">Mojo: 284 ms with packing, RoPE and GELU fused in. llama.cpp: 302 ms, plus 168 for those steps</p></div>
+<div class="wr"><p class="wl">CPU, between kernels</p><div class="wt"><div class="wf sv" style="margin-left:257px;width:47px"></div></div><p class="wv">−116 ms</p><p class="wy">153 launches for the whole prompt in one piece, against eight batches of 512 tokens</p></div>
+<div class="wr"><p class="wl">Per-layer inputs</p><div class="wt"><div class="wf sv" style="margin-left:232px;width:25px"></div></div><p class="wv">−62 ms</p><p class="wy">4-bit weights on the matrix units, for the 15 layers that need every row; llama.cpp computes all 35 in fp16</p></div>
+<div class="wr"><p class="wl">Norms + residual</p><div class="wt"><div class="wf sv" style="margin-left:219px;width:13px"></div></div><p class="wv">−32 ms</p><p class="wy">One kernel does the output norm, the residual add and the next norm</p></div>
+<div class="wr"><p class="wl">Last row</p><div class="wt"><div class="wf sv" style="margin-left:210px;width:9px"></div></div><p class="wv">−22 ms</p><p class="wy">llama-bench’s batches of 2,048 tokens run the last 20 layers and the head twice</p></div>
+<div class="wr end"><p class="wl">Mojo</p><div class="wt"><div class="wf mj" style="margin-left:0px;width:210px"></div></div><p class="wv">517 ms</p><p class="wy">153 kernels for the same 15 layers</p></div>
+</div>
+<p class="src">Same runs as the slide before · TFLOP/s count the keys each query can see · matrix products: gate/up, down, QKV, O, per-layer gate</p>
+<aside>Where the 864 ms between llama.cpp's 1,381 ms and Mojo's 517 come from; the same runs and stage times as the slide before, grouped.
+
+Attention, 540 ms against 92. Both skip the keys a query cannot see, more or less: Mojo works in blocks of 64 keys inside the 512-token window; llama.cpp scores the 1,024 cells of its sliding cache. The difference is the hardware they use. llama.cpp converts Q, K and V to int8 and multiplies them with packed dot products on the shader ALUs (mul_mm_q8_kq_p8, mul_mm_q8_kqv), 96 queries at a time for the sliding layers; the full layers' scores are fp16 on the ALUs (mul_mm_f16_f32_kq_p8). Mojo's fa_w does scores, softmax and output in one kernel in fp16 on the matrix units, from tiles the QKV kernel wrote. The useful work, counting only the visible keys, is about 0.6 TFLOP: 6.6 TFLOP/s in Mojo, 1.1 in llama.cpp.
+
+Matrix products (gate/up, down, QKV, O and the per-layer gate), 284 ms against 470. Both run them on the matrix units, at 13 to 17 TFLOP/s against a peak of 17.5. llama.cpp's product kernels alone take 302 ms; around them it packs fp32 activations to fp16 (81 ms) and runs GeGLU, RoPE, the head norms and the KV-cache writes as kernels of their own (87 ms). Mojo's kernels do this work inside the product and write the next product's operand already packed.
+
+CPU and time between kernels, 77 ms against 193: derived, the benchmark's total less the kernels. Mojo launches 153 kernels for the layers that run on every row: 3 at the start and 10 a layer. llama.cpp launches 7,594 for the same part, over eight micro-batches, and 1,088 more for the last row.
+
+Per-layer inputs, 3 ms against 65: Gemma adds a small input to every layer, projected from the embedding. llama.cpp projects all 35 layers' for every row, with fp16 weights that it repacks in each micro-batch. Mojo projects only the 15 layers that need every row.
+
+Norms, 45 ms against 77. Last row, 16 ms against 38: with llama-bench's default batch of 2,048 tokens the 20 K/V-sharing layers and the head run once a batch, so twice here.
+
+What stays the same: the model, 4-bit weights, the prompt's length and the phone. Mojo's answers match its fp32 reference: the same first four tokens at 300 to 4,096 tokens.</aside>
+</section>
