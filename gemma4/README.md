@@ -226,8 +226,16 @@ glue. `GEMMA4_WHOLE=0` brings the batches back. It is on for E2B; E4B needs `GEM
 Qualcomm Device Cloud SM8975 (driver E17.52.10.04), int4, 2026-12-22. Each figure is the mean of prefills run three in
 a row from at most 40 °C, after a warm-up, and includes reading the prompt's embedding rows from the checkpoint. The
 4,096-token prompt has 876 different tokens; the last line's has 4,096, as `llama-bench`'s random prompts nearly do.
-Qualcomm's OpenCL branch of llama.cpp with their kernel library ran 4,096 tokens at 2,881 tokens/s on the same chip on
-2026-12-16 (a different phone and day), so this is 2.8 to 3.0× that.
+Against Qualcomm's OpenCL branch of llama.cpp (827398b, `llama-bench`, flash attention on), the same day on the same
+phone, runs interleaved, each started at about 35 °C or below, random tokens for both:
+
+| tokens/s | Mojo | llama.cpp + kernel library | llama.cpp, open kernels | Mojo / library |
+|---|---|---|---|---|
+| 4,096 tokens (3 rounds) | **7,924** (517 ms) | 2,966 | 1,997 | 2.67× |
+| 512 tokens (2 rounds) | **7,030** (72.8 ms) | 2,966 | | 2.4× |
+
+Micro-batches of 1,024 (2,910) and 2,048 (2,433) and the branch's 21 December commit e86a851 (2,933) are no faster for
+llama.cpp at 4,096 tokens. On the text prompt Mojo took 467 ms in this session.
 
 What changed, for each of the 15 layers that run on every row:
 - **q/k/v** (`qkv_w`): the product, the norm over each head, RoPE, the attention's tiles and decode's fp16 cache in one
