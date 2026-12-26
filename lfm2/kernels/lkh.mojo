@@ -603,10 +603,11 @@ def gemm_k_add[WM: Int, WN: Int, BKS: Int, RG: Int, ALONG_K: Bool, GS: Int = 64,
     xa: F16, wq: U32, ws: F16, y: F32, ss: F32, n: Int32, k: Int32, count: Int32
 ):
     """gemm_k with the residual add fused (AdrenoBLAS's 'a' epilogue): y (rows x n, fp32) += X W^T for rows < count,
-    and ss[r (n / 64) + c / 64] = the sum of squares of row r of the updated y over the 64 columns c .. (0 for rows >=
-    count), for the next RMSNorm (l85.norm_pack_ss). The accumulators go through shared memory two subgroups at a
-    time; then every thread of the workgroup takes 4 columns of a staged row (16 threads a row: y read and written
-    256 bytes at a time) and the row's sum of squares is reduced in shared memory."""
+    and ss[r (n / 64) + c / 64] = the sum of squares of row r of the updated y over the 64 columns c .., for the next
+    RMSNorm (l85.norm_pack_ss). Rows >= count, the padding, must hold finite values (the callers' are 0). The
+    accumulators go through shared memory two subgroups at a time; then every thread of the workgroup takes 4 columns of
+    a staged row (16 threads a row: y read and written 256 bytes at a time) and the row's sum of squares is reduced in
+    shared memory."""
     comptime BN = 64 * WN
     comptime LD = BKS + PAD
     comptime T = 64 * WM * WN
@@ -635,12 +636,12 @@ def gemm_k_add[WM: Int, WN: Int, BKS: Int, RG: Int, ALONG_K: Bool, GS: Int = 64,
             var s2 = 2 * rd + tr // 64  # the subgroup whose tile this row is
             var r = Int(block_idx.y) * 64 * WM + (s2 // WN) * 64 + tr % 64
             var col = colw + (s2 % WN) * 64 + cg
-            var part = Float32(0)
-            if r < cnt:
-                var v = y.load[width=4](r * nn + col) + sb.load[width=4](tr * LDS + cg).cast[DType.float32]()
-                y.store(r * nn + col, v)
-                part = (v * v).reduce_add()
-            red[t] = part
+            # Padding rows add 0 rather than branch: `if r < cnt` here splits a subgroup's lanes at the prompt's end,
+            # and with 1 x 4 subgroups prompts that need padding then got wrong logits on the 850.
+            var real = Float32(1 if r < cnt else 0)
+            var v = y.load[width=4](r * nn + col) + sb.load[width=4](tr * LDS + cg).cast[DType.float32]() * real
+            y.store(r * nn + col, v)
+            red[t] = (v * v).reduce_add()
             barrier()
             if t % 16 == 0:
                 var tot = Float32(0)
